@@ -228,8 +228,9 @@ class BrowserTools(private val session: BrowserToolSession) {
             "scroll" -> {
                 val dx = a.int("dx") ?: 0
                 val dy = a.int("dy") ?: 0
-                val r = a.str("refid")?.let { page.scroll(it, dx, dy) }
-                    ?: page.scrollByCoordinates(a.int("x") ?: 640, a.int("y") ?: 360, dx, dy)
+                val refid = a.str("refid")
+                val r = if (!refid.isNullOrBlank()) page.scroll(refid, dx, dy)
+                    else page.scrollByCoordinates(a.int("x") ?: 640, a.int("y") ?: 360, dx, dy)
                 r.describe()
             }
             "drag" -> {
