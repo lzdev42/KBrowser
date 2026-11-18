@@ -1,25 +1,12 @@
 package xyz.kbrowser.webview
 
-/**
- * Cleans the AX tree: keeps only nodes inside the viewport.
- *
- * Viewport range: centerX ∈ [scrollX, scrollX + innerWidth], centerY ∈ [scrollY, scrollY + innerHeight].
- * Uses the same viewport filtering as [toYamlSnapshot] with [SnapshotMode.VIEWPORT].
- */
+internal fun AxTreeData.intersectsViewport(node: AxNode): Boolean =
+    node.isVisible && node.width > 0 && node.height > 0 &&
+        node.x < scrollX.toLong() + innerWidth && node.x.toLong() + node.width > scrollX &&
+        node.y < scrollY.toLong() + innerHeight && node.y.toLong() + node.height > scrollY
+
+/** Keeps nodes with a box intersecting the viewport for the debug overlay. */
 fun AxTreeData.getCleanedAxTree(): AxTreeData {
-    val left = scrollX
-    val right = scrollX + innerWidth
-    val top = scrollY
-    val bottom = scrollY + innerHeight
-
-    val filtered = nodes.filter { node ->
-        node.centerX in left..right && node.centerY in top..bottom
-    }
-
-    return this.copy(
-        nodes = filtered,
-        totalElements = filtered.size,
-        visibleElements = filtered.count { it.isVisible },
-        hiddenElements = filtered.count { !it.isVisible }
-    )
+    val visible = nodes.filter { !it.ignored && intersectsViewport(it) }
+    return copy(nodes = visible, totalElements = visible.size, visibleElements = visible.size, hiddenElements = 0)
 }

@@ -243,7 +243,7 @@ internal class KBDebugJvm(
     }
 
     override suspend fun executeCdp(method: String, params: String): String? {
-        val dt = devTools ?: return null
+        val dt = devTools?.takeUnless { it.isClosed } ?: cefBrowser.devToolsClient ?: return null
         if (dt.isClosed) return null
         return withContext(Dispatchers.IO) {
             try {

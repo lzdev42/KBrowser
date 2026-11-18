@@ -14,25 +14,25 @@ import xyz.kbrowser.webview.KBPage
 import xyz.kbrowser.webview.KeyboardKey
 import xyz.kbrowser.webview.OperationResult
 import xyz.kbrowser.webview.SnapshotMode
+import xyz.kbrowser.webview.SnapshotOptions
 import java.util.Base64
 
 /**
- * The KBrowser AI tool surface: six tools covering the agent loop
+ * The KBrowser AI tool surface: tools covering the agent loop
  * perceive (snapshot) -> decide -> act -> observe.
  *
  * - browser_navigate      : loadUrl (+ optional newTab), returns snapshot automatically
  * - browser_navigate_back : history back, returns snapshot
  * - browser_snapshot      : AX tree as compact YAML; refids are the only element handle
  * - browser_act           : one dispatcher for click/type/fill/press/select/hover/scroll/
- *                           drag/upload/dialog/wait_for/wait; physical-first with
- *                           automatic JS fallback on occlusion
+ *                           drag/upload/dialog/wait_for/wait
+ * - browser_get           : live text, value, state, geometry or a named DOM attribute by ref
  * - browser_observe       : delta (what changed) / network body / health / screenshot / tabs
  * - browser_tabs          : list / close / close_others — multi-tab hygiene
  * - browser_eval          : JS escape hatch
  *
  * Every tool accepts an optional `pageId`; omitted = active tab. Intentionally NOT
- * exposed: selector-based locators (refid workflow replaces them), manual js* variants
- * (fallback is automatic), executeCdp (host escape hatch only).
+ * exposed: selector-based locators, manual js* variants, executeCdp.
  *
  * Bind via [listSpecs] (for the host's tool registry) + [call] (dispatch), against a
  * host-provided [BrowserToolSession].
@@ -61,13 +61,18 @@ class BrowserTools(private val session: BrowserToolSession) {
                 prop("pageId", "string", "Target tab; omitted = active tab")
             }))
         add(ToolSpec("browser_snapshot",
-            "Capture the page as compact YAML. Each element has a refid; pass refids to browser_act. Do this first if you have not navigated yet, and re-do it after page changes (refids may go stale).",
+            "Capture the page as semantic YAML. Pass emitted refids to browser_act or browser_get. Do this first if you have not navigated yet, and re-do it after page changes (refids may go stale).",
             schema {
                 prop("mode", "string", "viewport = visible elements only (default, token-efficient); clean = whole page", enum = listOf("viewport", "clean"))
+                prop("compact", "boolean", "Remove empty branches (default true)")
+                prop("interactive", "boolean", "Keep nodes with refs for actions and useful semantic context (default false)")
+                prop("depth", "integer", "Maximum output depth, where roots are depth 0")
+                prop("selector", "string", "Limit the snapshot to the first matching CSS subtree")
+                prop("urls", "boolean", "Include href for links (default false)")
                 prop("pageId", "string", "Target tab; omitted = active tab")
             }))
         add(ToolSpec("browser_act",
-            "Perform one interaction on the page. Refids come from browser_snapshot. The result tells you whether the action hit the target (occlusion is detected), so you usually do NOT need a new snapshot unless the result indicates the page changed.",
+            "Perform one interaction on the page. Refids come from browser_snapshot. JVM pointer actions resolve refs against the current document and check hit targets before dispatching clicks. Read current state with browser_get or browser_observe.",
             schema {
                 prop("action", "string", "click=physical click; type=click focus then physical typing (human-like); fill=JS set value + verify (for plain fields); press=key after focusing (or global); select=pick option in <select>; hover; scroll; drag; upload=set files on input[type=file]; dialog=answer a JS alert/confirm/prompt reported by observe; wait_for=wait until text appears/disappears or URL changes; scroll_to=scroll an element into view (refid, returns its viewport rect); reload=re-render current page (returns fresh snapshot); wait=sleep", required = true, enum = listOf("click","type","fill","press","select","hover","scroll","scroll_to","drag","upload","dialog","wait_for","reload","wait"))
                 prop("refid", "string", "Target element refid from snapshot (required for click/type/fill/select/hover/upload/scroll_to; drag uses startRefid)")
@@ -86,7 +91,14 @@ class BrowserTools(private val session: BrowserToolSession) {
                 prop("accept", "boolean", "dialog: true=OK/accept, false=cancel/dismiss")
                 prop("promptText", "string", "dialog: text for prompt dialogs")
                 prop("ms", "integer", "wait: milliseconds (max 10000)")
-                prop("fallbackJs", "boolean", "click: retry via DOM click when physically occluded (default true)")
+                prop("fallbackJs", "boolean", "click: retry via DOM click when physically occluded (default false)")
+                prop("pageId", "string", "Target tab; omitted = active tab")
+            }))
+        add(ToolSpec("browser_get",
+            "Read live text, value, checked/disabled state, viewport geometry, and optionally a DOM attribute from a snapshot refid.",
+            schema {
+                prop("refid", "string", "Element refid from browser_snapshot", required = true)
+                prop("attribute", "string", "Optional DOM attribute name")
                 prop("pageId", "string", "Target tab; omitted = active tab")
             }))
         add(ToolSpec("browser_observe",
@@ -145,8 +157,22 @@ class BrowserTools(private val session: BrowserToolSession) {
                 args.bool("newTab") ?: false, args.str("pageId")
             )
             "browser_navigate_back" -> navigateBack(args.str("pageId"))
-            "browser_snapshot" -> listOf(ToolContent.Text(snapshotOf(session.resolve(args.str("pageId")), args.str("mode") ?: "viewport")))
+            "browser_snapshot" -> listOf(ToolContent.Text(snapshotOf(
+                session.resolve(args.str("pageId")), args.str("mode") ?: "viewport",
+                SnapshotOptions(
+                    compact = args.bool("compact") ?: true,
+                    interactive = args.bool("interactive") ?: false,
+                    depth = args.int("depth"),
+                    selector = args.str("selector"),
+                    urls = args.bool("urls") ?: false,
+                    maxCharacters = MAX_TEXT
+                )
+            )))
             "browser_act" -> act(args)
+            "browser_get" -> {
+                val page = session.resolve(args.str("pageId"))
+                listOf(ToolContent.Text(page.readElement(args.refidOrThrow("browser_get"), args.str("attribute")).toString()))
+            }
             "browser_observe" -> observe(args)
             "browser_tabs" -> tabs(args)
             "browser_eval" -> listOf(ToolContent.Text(eval(args.str("expression") ?: throw IllegalArgumentException("expression is required"), args.str("pageId"))))
@@ -159,7 +185,7 @@ class BrowserTools(private val session: BrowserToolSession) {
         val msg = when (t) {
             is xyz.kbrowser.webview.ElementNotFoundException ->
                 "STALE_REFID: ${t.message} The page has changed since your last browser_snapshot " +
-                "(refids do not survive navigation or dynamic updates). Take a fresh browser_snapshot and retry with the new refid."
+                "(the ref may be from a different document or match an ambiguous replacement). Take a fresh browser_snapshot and retry with the new refid."
             else -> t.message ?: t.toString()
         }.take(500)
         ToolResult(listOf(ToolContent.Text("ERROR: $msg")), isError = true)
@@ -183,11 +209,10 @@ class BrowserTools(private val session: BrowserToolSession) {
     private suspend fun snapshotSettled(page: KBPage, mode: String = "viewport"): String {
         var attempts = 0
         while (true) {
-            val result = page.snapshot(if (mode == "clean") SnapshotMode.CLEAN else SnapshotMode.VIEWPORT)
-            if (result.rawTree.totalElements > 0 || attempts >= 6) {
+            val result = page.snapshot(if (mode == "clean") SnapshotMode.CLEAN else SnapshotMode.VIEWPORT, SnapshotOptions(maxCharacters = MAX_TEXT))
+            if (result.rawTree.visibleElements > 0 || attempts >= 6) {
                 val yaml = result.yaml
-                val body = if (yaml.length > MAX_TEXT) yaml.take(MAX_TEXT) + "\n...[truncated ${yaml.length} chars total]" else yaml
-                return "pageId: \"${page.uuid}\"\n$body"
+                return "pageId: \"${page.uuid}\"\n$yaml"
             }
             attempts++
             delay(300)
@@ -200,11 +225,13 @@ class BrowserTools(private val session: BrowserToolSession) {
         return listOf(ToolContent.Text(snapshotOf(page, "viewport")))
     }
 
-    /** YAML snapshot with the owning pageId as the first (valid YAML) key. */
-    private suspend fun snapshotOf(page: KBPage, mode: String): String {
-        val yaml = page.snapshot(if (mode == "clean") SnapshotMode.CLEAN else SnapshotMode.VIEWPORT).yaml
-        val body = if (yaml.length > MAX_TEXT) yaml.take(MAX_TEXT) + "\n...[truncated ${yaml.length} chars total]" else yaml
-        return "pageId: \"${page.uuid}\"\n$body"
+    private suspend fun snapshotOf(
+        page: KBPage,
+        mode: String,
+        options: SnapshotOptions = SnapshotOptions(maxCharacters = MAX_TEXT)
+    ): String {
+        val yaml = page.snapshot(if (mode == "clean") SnapshotMode.CLEAN else SnapshotMode.VIEWPORT, options).yaml
+        return "pageId: \"${page.uuid}\"\n$yaml"
     }
 
     // ── act ───────────────────────────────────────────────────────────────
@@ -216,9 +243,9 @@ class BrowserTools(private val session: BrowserToolSession) {
         return listOf(ToolContent.Text(when (action) {
             "click" -> {
                 val refid = a.str("refid") ?: throw IllegalArgumentException("refid is required for click")
-                var r = page.click(refid)
+                val r = page.click(refid)
                 out.add(r.describe())
-                if (r is OperationResult.Failure && a.bool("fallbackJs") != false) {
+                if (r is OperationResult.Failure && r.reason.startsWith("click intercepted") && a.bool("fallbackJs") == true) {
                     page.jsClick(refid)
                     out.add("physical click failed (${r.reason}); retried via DOM click")
                 }
@@ -243,25 +270,28 @@ class BrowserTools(private val session: BrowserToolSession) {
             "type" -> {
                 val refid = a.refidOrThrow("type")
                 val text = a.str("text") ?: throw IllegalArgumentException("text is required for type")
-                page.click(refid) // focus
+                val focus = page.click(refid)
+                if (focus is OperationResult.Failure) return listOf(ToolContent.Text(focus.describe()))
                 page.type(text)
                 "typed ${text.length} chars"
             }
             "fill" -> {
                 val refid = a.refidOrThrow("fill")
                 val text = a.str("text") ?: throw IllegalArgumentException("text is required for fill")
-                val selector = selectorOf(page, refid)
-                page.locator(selector).fill(text).describe()
+                page.fillElement(refid, text).describe()
             }
             "select" -> {
                 val refid = a.refidOrThrow("select")
                 val value = a.str("text") ?: throw IllegalArgumentException("text is required for select")
-                page.locator(selectorOf(page, refid)).selectOption(value)
+                page.selectElement(refid, value)
                 "selected '$value'"
             }
             "press" -> {
                 val key = parseKey(a.str("key") ?: throw IllegalArgumentException("key is required for press"))
-                if (a.str("refid") != null) page.click(a.str("refid")!!) // focus first
+                a.str("refid")?.let { refid ->
+                    val focus = page.click(refid)
+                    if (focus is OperationResult.Failure) return listOf(ToolContent.Text(focus.describe()))
+                }
                 val modifier = a.str("key")!!.takeIf { it.contains("+") }?.substringBefore("+")
                 if (modifier != null) page.pressKeyCombination(parseKey(modifier), parseKey(a.str("key")!!.substringAfter("+")))
                 else page.press(key)
@@ -302,17 +332,6 @@ class BrowserTools(private val session: BrowserToolSession) {
         is OperationResult.Success -> if (verified) "ok ($detail)" else "sent, unverified (${detail})"
         is OperationResult.Failure -> "FAILED: $reason"
         OperationResult.Acknowledged -> "sent (no verification available)"
-    }
-
-    /**
-     * Resolves a refid to a CSS selector with a FRESH tree fetch, so the lookup is
-     * self-consistent (refid -> selector come from the same fetch). refids on the JVM
-     * CDP path are stable DOM backend ids, so this is safe between snapshots.
-     */
-    private suspend fun selectorOf(page: KBPage, refid: String): String {
-        val node = page.snapshot(SnapshotMode.CLEAN).rawTree.nodes.firstOrNull { it.refid == refid }
-            ?: throw IllegalArgumentException("refid '$refid' not found; take a new browser_snapshot")
-        return node.selector
     }
 
     private fun parseKey(s: String): KeyboardKey =

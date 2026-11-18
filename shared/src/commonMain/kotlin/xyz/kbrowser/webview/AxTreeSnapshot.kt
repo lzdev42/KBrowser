@@ -1,354 +1,172 @@
 package xyz.kbrowser.webview
 
-enum class SnapshotMode {
-    VIEWPORT,
-    CLEAN
+import kotlinx.serialization.json.JsonPrimitive
+
+enum class SnapshotMode { VIEWPORT, CLEAN }
+
+data class SnapshotOptions(
+    val compact: Boolean = true,
+    val interactive: Boolean = false,
+    val depth: Int? = null,
+    val selector: String? = null,
+    val urls: Boolean = false,
+    val maxCharacters: Int? = null
+) {
+    init {
+        require(depth == null || depth >= 0) { "depth must be nonnegative" }
+        require(maxCharacters == null || maxCharacters > 0) { "maxCharacters must be positive" }
+    }
 }
 
-data class SnapshotResult(
-    val yaml: String,
-    val rawTree: AxTreeData
-)
+data class SnapshotResult(val yaml: String, val rawTree: AxTreeData)
 
-fun AxTreeData.toYamlSnapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): String {
-    val nodes = this.nodes
+private val controlRoles = setOf(
+    "button", "link", "textbox", "checkbox", "radio", "combobox", "listbox", "menuitem",
+    "menuitemcheckbox", "menuitemradio", "option", "searchbox", "slider", "spinbutton",
+    "switch", "tab", "treeitem", "iframe"
+)
+private val contentRoles = setOf("heading", "listitem", "article", "region", "main", "navigation")
+private val tableRoles = setOf("cell", "gridcell", "columnheader", "rowheader")
+private val wrappers = setOf("generic", "none", "presentation", "")
+private val rowRoles = setOf("row", "listitem", "article")
+private val invisibleNameChars = setOf('\uFEFF', '\u200B', '\u2060')
+
+private fun String.cleanName() = filterNot { it in invisibleNameChars }.replace('\u00A0', ' ')
+private fun quote(text: String) = JsonPrimitive(text).toString()
+private fun AxNode.hasRef() = !refid.startsWith("ax_") && refid.isNotEmpty()
+private fun AxNode.isControl() = role.lowercase() in controlRoles || state.containsKey("interaction")
+
+private data class SnapshotNode(val node: AxNode, val children: List<SnapshotNode>, val context: String?)
+
+fun AxTreeData.toYamlSnapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): String =
+    toYamlSnapshot(mode, SnapshotOptions())
+
+fun AxTreeData.toYamlSnapshot(mode: SnapshotMode, options: SnapshotOptions): String =
+    renderSnapshot(mode, options, null)
+
+internal fun AxTreeData.renderSnapshot(
+    mode: SnapshotMode,
+    options: SnapshotOptions,
+    scope: Set<Long>?
+): String {
     if (nodes.isEmpty()) return ""
+    require(options.selector == null || scope != null) { "Selector scoping requires a page snapshot" }
 
-    val nodeIndex = nodes.associateBy { it.refid }
-    val parentMap = mutableMapOf<String, String>()
-    val childrenMap = mutableMapOf<String, MutableList<AxNode>>()
-
-    val hasCdpHierarchy = nodes.any { it.childIds.isNotEmpty() }
-    if (hasCdpHierarchy) {
-        buildCdpTree(nodes, nodeIndex, parentMap, childrenMap)
-    } else {
-        buildCoordTree(nodes, parentMap, childrenMap)
+    val index = nodes.associateBy { it.refid }
+    val children = nodes.flatMap { it.childIds }.toHashSet()
+    val visited = mutableSetOf<String>()
+    fun rowContext(node: AxNode): String? {
+        val words = mutableListOf<String>()
+        val seen = mutableSetOf<String>()
+        fun collect(current: AxNode) {
+            if (words.size >= 4 || !seen.add(current.refid) || current.isControl() || current.role.equals("ListMarker", ignoreCase = true)) return
+            val name = current.text.cleanName().trim()
+            if (name.isNotEmpty()) words.add(name)
+            else current.childIds.mapNotNull(index::get).forEach(::collect)
+        }
+        collect(node)
+        return words.distinct().joinToString(" ").take(80).ifBlank { null }
     }
 
-    val roots = nodes
-        .filter { it.refid !in parentMap }
-        .sortedWith(compareBy({ it.y }, { it.x }))
+    fun project(node: AxNode, insideScope: Boolean, parentVisible: Boolean, context: String?): List<SnapshotNode> {
+        if (!visited.add(node.refid)) return emptyList()
+        val role = node.role.lowercase()
+        if (role == "inlinetextbox" || role == "listmarker" || node.tagName.startsWith("::")) return emptyList()
+        val inScope = insideScope || node.backendNodeId?.let { scope?.contains(it) } == true
+        val visible = intersectsViewport(node)
+        val row = if (role in rowRoles && inScope) rowContext(node) ?: context else context
+        val projected = node.childIds.flatMap { id ->
+            index[id]?.let { project(it, inScope, visible || (parentVisible && !node.isVisible), row) }.orEmpty()
+        }
+        val merged = mutableListOf<SnapshotNode>()
+        for (child in projected) {
+            val previous = merged.lastOrNull()
+            if (previous?.node?.role == "StaticText" && child.node.role == "StaticText") {
+                merged[merged.lastIndex] = previous.copy(node = previous.node.copy(text = previous.node.text + child.node.text))
+            } else {
+                merged.add(child)
+            }
+        }
+        val name = node.text.cleanName()
+        if (merged.size == 1 && merged[0].node.role == "StaticText" && merged[0].node.text == name) merged.clear()
 
-    val sb = StringBuilder()
+        if (!inScope || node.ignored || role == "rootwebarea" || role == "webarea") return merged
+        if (mode == SnapshotMode.VIEWPORT && !visible &&
+            !(role == "statictext" && parentVisible && !node.isVisible)
+        ) {
+            // Keep semantic context around visible descendants, including large containers.
+            if (merged.isEmpty() || node.isControl()) return merged
+        }
+        if (role == "statictext" && name.isBlank()) return merged
+        val canAct = node.hasRef() && (node.isControl() || role in tableRoles || (role in contentRoles && name.isNotBlank()))
+        if (options.interactive && !canAct) return merged
+        if (role in wrappers && !canAct && name.isBlank() && merged.size <= 1) return merged
+        if (options.compact && !canAct && name.isBlank() && node.state.isEmpty() && merged.isEmpty()) return merged
+        return listOf(SnapshotNode(node.copy(text = name, refid = if (canAct) node.refid else ""), merged, row))
+    }
 
-    sb.append("url: ").append(yamlStr(url)).append('\n')
-    sb.append("innerWidth: ").append(innerWidth).append('\n')
-    sb.append("innerHeight: ").append(innerHeight).append('\n')
-    sb.append("scrollX: ").append(scrollX).append('\n')
-    sb.append("scrollY: ").append(scrollY).append('\n')
+    val roots = nodes.filter { it.refid !in children }.flatMap { project(it, scope == null, false, null) }
+    val labels = mutableMapOf<Pair<String, String>, Int>()
+    fun count(items: List<SnapshotNode>, depth: Int) {
+        if (options.depth?.let { depth > it } == true) return
+        for (item in items) {
+            if (item.node.isControl()) {
+                val key = item.node.role to item.node.text
+                labels[key] = (labels[key] ?: 0) + 1
+            }
+            count(item.children, depth + 1)
+        }
+    }
+    count(roots, 0)
+
+    val output = StringBuilder()
+    output.append("url: ").append(quote(url)).append('\n')
+    output.append("innerWidth: ").append(innerWidth).append('\n')
+    output.append("innerHeight: ").append(innerHeight).append('\n')
+    output.append("scrollX: ").append(scrollX).append('\n')
+    output.append("scrollY: ").append(scrollY).append('\n')
     if (mode == SnapshotMode.CLEAN) {
-        sb.append("documentWidth: ").append(documentWidth).append('\n')
-        sb.append("documentHeight: ").append(documentHeight).append('\n')
+        output.append("documentWidth: ").append(documentWidth).append('\n')
+        output.append("documentHeight: ").append(documentHeight).append('\n')
     }
-    sb.append("nodes:\n")
-
-    val left = scrollX
-    val right = scrollX + innerWidth
-    val top = scrollY
-    val bottom = scrollY + innerHeight
-
-    val compactCache = mutableMapOf<String, Int>()
-
-    for (root in roots) {
-        serializeNodeCompact(root, 1, sb, childrenMap, left, right, top, bottom, mode, compactCache)
-    }
-
-    return sb.toString().trimEnd()
-}
-
-private fun yamlStr(s: String): String {
-    if (s.isEmpty()) return "\"\""
-    val escaped = s
-        .replace("\\", "\\\\")
-        .replace("\"", "\\\"")
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    return "\"$escaped\""
-}
-
-private fun yamlStrOrNull(s: String?): String {
-    return if (s == null) "null" else yamlStr(s)
-}
-
-private fun buildCdpTree(
-    allNodes: List<AxNode>,
-    nodeIndex: Map<String, AxNode>,
-    parentMap: MutableMap<String, String>,
-    childrenMap: MutableMap<String, MutableList<AxNode>>,
-) {
-    for (node in allNodes) {
-        for (childId in node.childIds) {
-            if (nodeIndex.containsKey(childId) && childId !in parentMap) {
-                parentMap[childId] = node.refid
-                childrenMap.getOrPut(node.refid) { mutableListOf() }.add(nodeIndex[childId]!!)
+    var written = 0
+    var truncated = false
+    fun emit(items: List<SnapshotNode>, depth: Int, header: String) {
+        if (items.isEmpty() || options.depth?.let { depth > it } == true) return
+        var first = true
+        for (item in items) {
+            val node = item.node
+            val indent = "  ".repeat(depth * 2 + 1)
+            val line = buildString {
+                append(indent).append("- role: ").append(quote(node.role.ifEmpty { "generic" })).append('\n')
+                if (node.refid.isNotEmpty()) append(indent).append("  refid: ").append(quote(node.refid)).append('\n')
+                if (node.text.isNotEmpty()) append(indent).append("  text: ").append(quote(node.text)).append('\n')
+                for ((key, value) in node.state) {
+                    append(indent).append("  ").append(key).append(": ").append(quote(value)).append('\n')
+                }
+                if (node.isControl() && (node.text.isBlank() || (labels[node.role to node.text] ?: 0) > 1)) {
+                    val hint = listOfNotNull(node.hint, item.context?.let { "in: $it" }).joinToString("; ")
+                    if (hint.isNotBlank()) append(indent).append("  hint: ").append(quote(hint)).append('\n')
+                }
+                node.occludedBy?.let { append(indent).append("  occludedBy: ").append(quote(it)).append('\n') }
+                if (options.urls) node.attributes["href"]?.let {
+                    append(indent).append("  href: ").append(quote(it)).append('\n')
+                }
             }
-        }
-    }
-}
-
-private fun buildCoordTree(
-    allNodes: List<AxNode>,
-    parentMap: MutableMap<String, String>,
-    childrenMap: MutableMap<String, MutableList<AxNode>>,
-) {
-    val nodeArea = { n: AxNode -> n.width.toLong() * n.height.toLong() }
-
-    for (node in allNodes) {
-        var bestParent: AxNode? = null
-        var bestArea = Long.MAX_VALUE
-
-        for (candidate in allNodes) {
-            if (candidate.refid == node.refid) continue
-            val area = nodeArea(candidate)
-            if (area <= nodeArea(node)) continue
-            val contains = node.centerX >= candidate.x &&
-                    node.centerX <= candidate.x + candidate.width &&
-                    node.centerY >= candidate.y &&
-                    node.centerY <= candidate.y + candidate.height
-            if (contains && area < bestArea) {
-                bestArea = area
-                bestParent = candidate
+            val extra = line.length.toLong() + if (first) header.length else 0
+            if (options.maxCharacters?.let { output.length + extra > it } == true) {
+                truncated = true
+                continue
             }
-        }
-
-        if (bestParent != null) {
-            parentMap[node.refid] = bestParent.refid
-            childrenMap.getOrPut(bestParent.refid) { mutableListOf() }.add(node)
-        }
-    }
-}
-
-private fun serializeNodeCompact(
-    node: AxNode,
-    depth: Int,
-    sb: StringBuilder,
-    childrenMap: Map<String, List<AxNode>>,
-    left: Int, right: Int, top: Int, bottom: Int,
-    mode: SnapshotMode,
-    compactCache: MutableMap<String, Int>
-) {
-    if (mode == SnapshotMode.VIEWPORT && !hasViewportDescendants(node, childrenMap, left, right, top, bottom)) return
-
-    val sortedChildren = childrenMap[node.refid]
-        ?.sortedWith(compareBy({ it.y }, { it.x }))
-
-    if (node.tagName == "#text" || node.role == "StaticText") return
-    if (node.tagName.startsWith("::")) return
-
-    val isSelfVisibleOrInteractive = node.isVisible || isCleanInteractive(node)
-    val isSelfInViewport = node.centerX in left..right && node.centerY in top..bottom
-
-    var shouldSkipSelf = !isSelfVisibleOrInteractive || isEmptyGenericContainer(node, childrenMap)
-    if (mode == SnapshotMode.VIEWPORT) {
-        shouldSkipSelf = shouldSkipSelf || !isSelfInViewport
-    }
-
-    if (shouldSkipSelf) {
-        val children = childrenMap[node.refid] ?: emptyList()
-        val compactDescendantsCount = children.sumOf { countCompactDescendants(it, childrenMap, left, right, top, bottom, mode, compactCache) }
-        if (compactDescendantsCount >= 2) {
-            shouldSkipSelf = false
+            if (first) output.append(header)
+            first = false
+            output.append(line)
+            written++
+            emit(item.children, depth + 1, "$indent  children:\n")
         }
     }
-
-    if (shouldSkipSelf) {
-        sortedChildren?.forEach { serializeNodeCompact(it, depth, sb, childrenMap, left, right, top, bottom, mode, compactCache) }
-        return
-    }
-
-    val listIndent = "  ".repeat(depth)
-    val fieldIndent = "  ".repeat(depth + 1)
-
-    sb.append(listIndent).append("- refid: ").append(yamlStr(node.refid)).append('\n')
-
-    val roleLower = node.role.lowercase()
-    val isGeneric = roleLower == "generic" || roleLower == "none" || roleLower == "presentation" || node.role.isEmpty()
-    val mappedRole = if (isGeneric) {
-        val lowerClass = node.className.lowercase()
-        if (isLikelyContainerClass(lowerClass)) {
-            null
-        } else if (lowerClass.contains("select") || lowerClass.contains("dropdown")) {
-            "combobox"
-        } else if (lowerClass.contains("btn") || lowerClass.contains("button") || lowerClass.contains("close") || lowerClass.contains("dismiss") || lowerClass.contains("toggle") || lowerClass.contains("trigger")) {
-            "button"
-        } else null
-    } else {
-        node.role
-    }
-
-    if (mappedRole != null) {
-        sb.append(fieldIndent).append("role: ").append(yamlStr(mappedRole)).append('\n')
-    }
-
-    val effectiveText = if (node.text.isNotEmpty()) {
-        node.text
-    } else {
-        sortedChildren
-            ?.filter { it.tagName == "#text" || it.role == "StaticText" }
-            ?.joinToString("") { it.text }
-            ?.takeIf { it.isNotEmpty() }
-            ?: ""
-    }
-    if (effectiveText.isNotEmpty()) {
-        sb.append(fieldIndent).append("text: ").append(yamlStr(effectiveText)).append('\n')
-    }
-
-    if (node.id.isNotEmpty()) {
-        sb.append(fieldIndent).append("id: ").append(yamlStr(node.id)).append('\n')
-    }
-
-    // selector: kept for logging/debugging; automation targets nodes by refid, not selector
-    if (node.selector.isNotEmpty()) {
-        sb.append(fieldIndent).append("selector: ").append(yamlStr(node.selector)).append('\n')
-    }
-
-    if (node.occludedBy != null) {
-        sb.append(fieldIndent).append("occludedBy: ").append(yamlStr(node.occludedBy)).append('\n')
-    }
-
-    val usefulAttrs = filterUsefulAttributes(node.attributes)
-    if (usefulAttrs.isNotEmpty()) {
-        sb.append(fieldIndent).append("attributes:\n")
-        val attrIndent = fieldIndent + "  "
-        for ((key, value) in usefulAttrs) {
-            sb.append(attrIndent).append(yamlStr(key)).append(": ").append(yamlStr(value)).append('\n')
-        }
-    }
-
-    if (!sortedChildren.isNullOrEmpty()) {
-        val childSb = StringBuilder()
-        for (child in sortedChildren) {
-            serializeNodeCompact(child, depth + 1, childSb, childrenMap, left, right, top, bottom, mode, compactCache)
-        }
-        if (childSb.isNotEmpty()) {
-            sb.append(fieldIndent).append("children:\n")
-            sb.append(childSb)
-        }
-    }
-}
-
-private fun hasViewportDescendants(
-    node: AxNode,
-    childrenMap: Map<String, List<AxNode>>,
-    left: Int, right: Int, top: Int, bottom: Int
-): Boolean {
-    val nodeRight = node.x + node.width
-    val nodeBottom = node.y + node.height
-    val intersects = node.x <= right && nodeRight >= left && node.y <= bottom && nodeBottom >= top
-    if (intersects) return true
-    val children = childrenMap[node.refid] ?: return false
-    return children.any { hasViewportDescendants(it, childrenMap, left, right, top, bottom) }
-}
-
-private fun countCompactDescendants(
-    node: AxNode,
-    childrenMap: Map<String, List<AxNode>>,
-    left: Int, right: Int, top: Int, bottom: Int,
-    mode: SnapshotMode,
-    cache: MutableMap<String, Int>
-): Int {
-    cache[node.refid]?.let { return it }
-
-    if (mode == SnapshotMode.VIEWPORT && !hasViewportDescendants(node, childrenMap, left, right, top, bottom)) {
-        cache[node.refid] = 0
-        return 0
-    }
-
-    if (node.tagName == "#text" || node.role == "StaticText") {
-        cache[node.refid] = 0
-        return 0
-    }
-    if (node.tagName.startsWith("::")) {
-        cache[node.refid] = 0
-        return 0
-    }
-
-    val isSelfVisibleOrInteractive = node.isVisible || isCleanInteractive(node)
-    val isSelfInViewport = node.centerX in left..right && node.centerY in top..bottom
-
-    var isSelfClean = isSelfVisibleOrInteractive && !isEmptyGenericContainer(node, childrenMap)
-    if (mode == SnapshotMode.VIEWPORT) {
-        isSelfClean = isSelfClean && isSelfInViewport
-    }
-
-    val children = childrenMap[node.refid] ?: emptyList()
-    val childrenCount = children.sumOf { countCompactDescendants(it, childrenMap, left, right, top, bottom, mode, cache) }
-
-    val result = if (isSelfClean) {
-        1
-    } else {
-        if (childrenCount >= 2) 1 else childrenCount
-    }
-
-    cache[node.refid] = result
-    return result
-}
-
-private fun isEmptyGenericContainer(node: AxNode, childrenMap: Map<String, List<AxNode>>): Boolean {
-    val role = node.role.lowercase()
-    if (role != "generic" && role != "none" && role != "presentation" && role.isNotEmpty()) return false
-    if (node.text.isNotEmpty()) return false
-    if (node.id.isNotEmpty()) return false
-    if (isCleanInteractive(node)) return false
-    val children = childrenMap[node.refid]
-    if (children != null && children.any { (it.tagName == "#text" || it.role == "StaticText") && it.text.isNotEmpty() }) {
-        return false
-    }
-    return true
-}
-
-private val CLEAN_INTERACTIVE_ROLES = setOf(
-    "button", "link", "checkbox", "radio", "textbox", "combobox",
-    "listbox", "menuitem", "menuitemcheckbox", "menuitemradio", "option",
-    "switch", "tab", "treeitem", "spinbutton", "slider", "searchbox", "img"
-)
-
-private val CLEAN_INTERACTIVE_TAGS = setOf(
-    "a", "button", "input", "textarea", "select", "details", "summary", "img"
-)
-
-private fun isLikelyContainerClass(className: String): Boolean {
-    val lower = className.lowercase()
-    return lower.contains("group") ||
-           lower.contains("container") ||
-           lower.contains("wrapper") ||
-           lower.contains("box") ||
-           lower.contains("list") ||
-           lower.contains("bar") ||
-           lower.contains("panel")
-}
-
-private fun isCleanInteractive(node: AxNode): Boolean {
-    if (node.role.lowercase() in CLEAN_INTERACTIVE_ROLES) return true
-    if (node.tagName.lowercase() in CLEAN_INTERACTIVE_TAGS) return true
-    if (node.attributes.containsKey("href")) return true
-    if (node.attributes.containsKey("placeholder")) return true
-
-    val lowerClass = node.className.lowercase()
-    if (!isLikelyContainerClass(lowerClass)) {
-        if (lowerClass.contains("close") || lowerClass.contains("dismiss") ||
-            lowerClass.contains("btn") || lowerClass.contains("button") ||
-            lowerClass.contains("select") || lowerClass.contains("dropdown") ||
-            lowerClass.contains("menu") || lowerClass.contains("toggle") ||
-            lowerClass.contains("trigger") || lowerClass.contains("switch") ||
-            lowerClass.contains("tab")) {
-            return true
-        }
-    }
-    return false
-}
-
-private val USEFUL_ATTR_NAMES = setOf(
-    "href", "placeholder", "type", "value", "checked", "selected",
-    "disabled", "readonly", "required", "title", "alt", "src",
-    "name", "for", "autocomplete", "action", "method", "target",
-    "tabindex", "rel"
-)
-
-private fun filterUsefulAttributes(attrs: Map<String, String>): Map<String, String> {
-    if (attrs.isEmpty()) return emptyMap()
-    return attrs.filter { (key, value) ->
-        value.isNotEmpty() && (key in USEFUL_ATTR_NAMES || key.startsWith("aria-"))
-    }
+    emit(roots, 0, "nodes:\n")
+    if (written == 0) output.append("nodes: []\n")
+    if (truncated) output.append("truncated: true\n")
+    return output.toString().trimEnd()
 }

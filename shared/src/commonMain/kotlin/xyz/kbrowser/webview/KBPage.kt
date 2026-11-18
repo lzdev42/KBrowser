@@ -14,6 +14,7 @@ import kotlinx.coroutines.delay
 import kotlin.random.Random
 import androidx.compose.ui.graphics.Color
 import xyz.kbrowser.webview.debug.KBDebug
+import kotlinx.serialization.json.*
 
 class KBPage(val webView: KBWebView) {
     val uuid: String = Random.nextLong().toString()
@@ -45,12 +46,6 @@ class KBPage(val webView: KBWebView) {
      */
     private val nodeCacheWriteLock = Mutex()
     @Volatile private var nodeCache: Map<String, AxNode> = emptyMap()
-
-    private suspend fun updateNodeCache(newCache: Map<String, AxNode>) {
-        nodeCacheWriteLock.withLock {
-            nodeCache = newCache
-        }
-    }
 
     private fun findPopupForNode(node: AxNode): AxNode? {
         val cache = nodeCache
@@ -149,6 +144,21 @@ class KBPage(val webView: KBWebView) {
      */
     suspend fun scrollIntoView(refid: String): OperationResult {
         val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
+        liveRef(node)?.let { ref ->
+            val point = ref.run("""
+                this.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+                const r = this.getBoundingClientRect();
+                const win = this.ownerDocument.defaultView;
+                if (r.width <= 0 || r.height <= 0 || r.right <= 0 || r.bottom <= 0 ||
+                    r.left >= win.innerWidth || r.top >= win.innerHeight) {
+                    return { reason: 'target is outside the viewport' };
+                }
+                return { x: r.x, y: r.y, width: r.width, height: r.height };
+            """.trimIndent())
+            val reason = point["reason"]?.jsonPrimitive?.contentOrNull
+            return if (reason == null) OperationResult.Success("scroll_into_view", detail = point.toString())
+            else OperationResult.Failure("scroll_into_view", reason)
+        }
         val escaped = node.selector.replace("\\", "\\\\").replace("'", "\\'")
         val js = """
             (function(){
@@ -273,7 +283,7 @@ class KBPage(val webView: KBWebView) {
     suspend fun screenshot(): ByteArray? =
         webView.takeScreenshot()?.imageData
 
-    private suspend fun getRawAxTree(): AxTreeData {
+    private suspend fun getRawAxTree(): AxTreeData = nodeCacheWriteLock.withLock {
         // Prefer the native CDP route on JVM: no JS injection, not blocked by CSP.
         val nativeTree = fetchAxTreeNative(webView)
         val treeData = if (nativeTree != null) {
@@ -284,8 +294,86 @@ class KBPage(val webView: KBWebView) {
             val jsonParser = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
             jsonParser.decodeFromString<AxTreeData>(json)
         }
-        updateNodeCache(treeData.nodes.associateBy { it.refid })
-        return treeData
+        nodeCache = treeData.nodes.associateBy { it.refid }
+        treeData
+    }
+
+    private fun liveRef(node: AxNode): LiveRef? {
+        if (node.backendNodeId == null) return null
+        val uniqueLabel = node.text.isNotBlank() && nodeCache.values.count {
+            !it.ignored && it.role == node.role && it.text == node.text
+        } == 1
+        return LiveRef(debug, node, uniqueLabel)
+    }
+
+    /** Reads the current DOM state of a snapshot ref. */
+    suspend fun readElement(refid: String, attribute: String? = null): JsonObject {
+        val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
+        val body = """
+            const rect = this.getBoundingClientRect();
+            return {
+                tag: this.localName,
+                text: this.innerText ?? this.textContent ?? '',
+                value: this.value ?? null,
+                checked: typeof this.checked === 'boolean' ? this.checked : this.getAttribute('aria-checked'),
+                disabled: this.matches(':disabled') || !!this.closest('[aria-disabled="true"]'),
+                attribute: args[0] == null ? null : this.getAttribute(args[0]),
+                rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+            };
+        """.trimIndent()
+        val arg = attribute?.let(::JsonPrimitive) ?: JsonNull
+        return liveRef(node)?.run(body, arg) ?: run {
+            val key = JsonPrimitive(refid)
+            val response = evaluateJavascript("""
+                (() => {
+                    const node = window.__kb_element_map?.get($key);
+                    if (!node?.isConnected) return '';
+                    const args = [$arg];
+                    return JSON.stringify(function() { $body }.call(node));
+                })()
+            """.trimIndent())
+            if (response.isBlank() || response == "null") throw ElementNotFoundException(refid)
+            Json.parseToJsonElement(response).jsonObject
+        }
+    }
+
+    internal suspend fun fillElement(refid: String, value: String): OperationResult {
+        val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
+        val ref = liveRef(node) ?: return locator(node.selector).fill(value)
+        val result = ref.run("""
+            if (!this.matches('input, textarea') || this.matches(':disabled') || this.readOnly)
+                return { reason: 'target is not an editable input' };
+            this.focus();
+            const prototype = this.localName === 'textarea'
+                ? this.ownerDocument.defaultView.HTMLTextAreaElement.prototype
+                : this.ownerDocument.defaultView.HTMLInputElement.prototype;
+            Object.getOwnPropertyDescriptor(prototype, 'value').set.call(this, args[0]);
+            this.dispatchEvent(new Event('input', { bubbles: true }));
+            this.dispatchEvent(new Event('change', { bubbles: true }));
+            return this.value === args[0] ? {} : { reason: 'input did not retain the supplied value' };
+        """.trimIndent(), JsonPrimitive(value))
+        val reason = result["reason"]?.jsonPrimitive?.contentOrNull
+        return if (reason == null) OperationResult.Success("fill", detail = "value updated")
+        else OperationResult.Failure("fill", reason)
+    }
+
+    internal suspend fun selectElement(refid: String, value: String) {
+        val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
+        val ref = liveRef(node)
+        if (ref == null) {
+            locator(node.selector).selectOption(value)
+            return
+        }
+        val result = ref.run("""
+            if (!this.matches('select:not(:disabled)')) return { reason: 'target is not an enabled select' };
+            const option = Array.from(this.options).find(option => option.value === args[0] || option.textContent.trim() === args[0]);
+            if (!option || option.matches(':disabled')) return { reason: 'no enabled option matches that value or text' };
+            this.value = option.value;
+            this.dispatchEvent(new Event('input', { bubbles: true }));
+            this.dispatchEvent(new Event('change', { bubbles: true }));
+            return {};
+        """.trimIndent(), JsonPrimitive(value))
+        result["reason"]?.jsonPrimitive?.contentOrNull?.let { error(it) }
     }
 
     /**
@@ -295,6 +383,22 @@ class KBPage(val webView: KBWebView) {
      */
     suspend fun click(refid: String): OperationResult {
         val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
+        val ref = liveRef(node)
+        if (ref != null) {
+            val point = ref.point()
+            point["reason"]?.jsonPrimitive?.contentOrNull?.let { return OperationResult.Failure("click", it) }
+            val x = point.getValue("x").jsonPrimitive.double
+            val y = point.getValue("y").jsonPrimitive.double
+            ref.mouse("mouseMoved", x, y)
+            val current = ref.point(scroll = false)
+            current["reason"]?.jsonPrimitive?.contentOrNull?.let { return OperationResult.Failure("click", it) }
+            if (current.getValue("x").jsonPrimitive.double != x || current.getValue("y").jsonPrimitive.double != y) {
+                return OperationResult.Failure("click", "target moved after pointer hover; retry the click")
+            }
+            ref.mouse("mousePressed", x, y)
+            ref.mouse("mouseReleased", x, y)
+            return OperationResult.Success("click", detail = "checked hit target and dispatched browser input")
+        }
         val popup = findPopupForNode(node)
         val popupSelector = popup?.selector
         val viewportCoords = performClickByCoordinates(webView, node.centerX, node.centerY, popupSelector)
@@ -313,7 +417,9 @@ class KBPage(val webView: KBWebView) {
      */
     suspend fun jsClick(refid: String) {
         val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
-        performClickByJs(webView, node.selector)
+        val ref = liveRef(node)
+        if (ref == null) performClickByJs(webView, node.selector)
+        else ref.run("this.click(); return {};")
     }
 
     /**
@@ -323,6 +429,13 @@ class KBPage(val webView: KBWebView) {
      */
     suspend fun hover(refid: String) {
         val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
+        val ref = liveRef(node)
+        if (ref != null) {
+            val point = ref.point(requireEnabled = false)
+            point["reason"]?.jsonPrimitive?.contentOrNull?.let { error(it) }
+            ref.mouse("mouseMoved", point.getValue("x").jsonPrimitive.double, point.getValue("y").jsonPrimitive.double)
+            return
+        }
         val popup = findPopupForNode(node)
         performHoverByCoordinates(webView, node.centerX, node.centerY, popup?.selector)
     }
@@ -344,6 +457,23 @@ class KBPage(val webView: KBWebView) {
      */
     suspend fun scroll(refid: String, deltaX: Int, deltaY: Int): OperationResult {
         val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
+        liveRef(node)?.let { ref ->
+            val point = ref.point(requireEnabled = false)
+            point["reason"]?.jsonPrimitive?.contentOrNull?.let { return OperationResult.Failure("scroll", it) }
+            val position = """
+                const positions = [];
+                for (let el = this; el; el = el.parentElement) positions.push([el.scrollLeft, el.scrollTop]);
+                const win = this.ownerDocument.defaultView;
+                positions.push([win.scrollX, win.scrollY]);
+                return { positions };
+            """.trimIndent()
+            val before = ref.run(position)
+            ref.mouse("mouseWheel", point.getValue("x").jsonPrimitive.double, point.getValue("y").jsonPrimitive.double, deltaX, deltaY)
+            delay(300)
+            val after = ref.run(position)
+            return if (before != after) OperationResult.Success("scroll", detail = "scroll position changed")
+            else OperationResult.Failure("scroll", "scroll position did not change")
+        }
         val scrollTopBefore = evaluateJavascript(
             "(function(){var e=document.querySelector('${node.selector.replace("'", "\\'")}');return String(e?e.scrollTop:window.scrollY)})()"
         ).trim().toDoubleOrNull() ?: 0.0
@@ -377,6 +507,33 @@ class KBPage(val webView: KBWebView) {
     suspend fun drag(startRefid: String, endRefid: String) {
         val startNode = nodeCache[startRefid] ?: throw ElementNotFoundException(startRefid)
         val endNode = nodeCache[endRefid] ?: throw ElementNotFoundException(endRefid)
+        val startRef = liveRef(startNode)
+        val endRef = liveRef(endNode)
+        if (startRef != null && endRef != null) {
+            val origin = startRef.point()
+            origin["reason"]?.jsonPrimitive?.contentOrNull?.let { error(it) }
+            val target = endRef.point(scroll = false)
+            target["reason"]?.jsonPrimitive?.contentOrNull?.let { error(it) }
+            val x = origin.getValue("x").jsonPrimitive.double
+            val y = origin.getValue("y").jsonPrimitive.double
+            val endX = target.getValue("x").jsonPrimitive.double
+            val endY = target.getValue("y").jsonPrimitive.double
+            startRef.mouse("mouseMoved", x, y)
+            startRef.mouse("mousePressed", x, y)
+            var currentX = x
+            var currentY = y
+            try {
+                for (step in 1..12) {
+                    currentX = x + (endX - x) * step / 12
+                    currentY = y + (endY - y) * step / 12
+                    startRef.mouse("mouseMoved", currentX, currentY, dragging = true)
+                    delay(15)
+                }
+            } finally {
+                withContext(kotlinx.coroutines.NonCancellable) { startRef.mouse("mouseReleased", currentX, currentY) }
+            }
+            return
+        }
         dragByCoordinates(startNode.centerX, startNode.centerY, endNode.centerX, endNode.centerY)
     }
 
@@ -523,10 +680,17 @@ class KBPage(val webView: KBWebView) {
      * and the raw [AxTreeData] ([SnapshotResult.rawTree]) from the same underlying fetch,
      * so refids are guaranteed consistent between the two.
      */
-    suspend fun snapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): SnapshotResult {
+    suspend fun snapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): SnapshotResult =
+        snapshot(mode, SnapshotOptions())
+
+    suspend fun snapshot(mode: SnapshotMode, options: SnapshotOptions): SnapshotResult {
         val rawTree = getRawAxTree()
-        val yaml = rawTree.toYamlSnapshot(mode)
-        return SnapshotResult(yaml, rawTree)
+        val scope = options.selector?.let { selector ->
+            val documentNode = rawTree.nodes.firstOrNull { it.documentBackendNodeId != null && it.documentLoaderId != null }
+                ?: error("Selector-scoped snapshots require the native CDP tree")
+            snapshotScope(debug, requireNotNull(documentNode.documentBackendNodeId), requireNotNull(documentNode.documentLoaderId), selector)
+        }
+        return SnapshotResult(rawTree.renderSnapshot(mode, options, scope), rawTree)
     }
 
     /**
@@ -574,7 +738,9 @@ class KBPage(val webView: KBWebView) {
      */
     suspend fun uploadFile(refid: String, filePaths: List<String>) {
         val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
-        performSetFiles(webView, node.selector, filePaths)
+        val ref = liveRef(node)
+        if (ref == null) performSetFiles(webView, node.selector, filePaths)
+        else ref.upload(filePaths)
     }
 
     /**

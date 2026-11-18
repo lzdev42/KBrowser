@@ -61,20 +61,20 @@ opencode 配置示例（`~/.config/opencode/opencode.json`）：
 ```
 
 Claude Code: `claude mcp add kbrowser -- /绝对路径/run-mcp-server.sh`。
-启动后 AI 端即出现本页描述的 7 个 `browser_*` 工具。
+启动后 AI 端即出现本页描述的 8 个 `browser_*` 工具。
 
 ## Agent 循环
 
 ```
 browser_navigate(url)                → pageId + snapshot（refid 句柄）
-browser_act(click, refid)            → 命中验证；遮挡自动降级 JS
+browser_act(click, refid)            → 点击前核对当前目标和遮挡
 browser_observe(kind=delta)          → 刚才发生了什么（导航/弹窗/报错/请求）
 browser_act(wait_for, text=...)      → 时序控制
 browser_act(scroll_to, refid)        → 视口外元素滚入
 browser_tabs(close_others)           → 收尾清理
 ```
 
-设计原则：**refid 是唯一元素句柄**（来自 snapshot 的 YAML）；物理交互优先、遮挡自动降级；
+设计原则：**refid 是唯一元素句柄**（来自 snapshot 的 YAML）；鼠标事件派发前检查目标和遮挡；
 错误即数据（`isError:true` 的结果携带恢复指引，AI 可自我纠正）；所有工具支持可选 `pageId`。
 
 ---
@@ -101,21 +101,25 @@ browser_tabs(close_others)           → 收尾清理
 
 ### browser_snapshot
 
-页面 → 紧凑 YAML。每个交互元素带 `refid`，传给 `browser_act`。页面变化后 refid 可能失效，需重新获取。
+页面 → 语义 YAML。输出中的 `refid` 可传给 `browser_act` 或 `browser_get`。导航到新文档后重新获取 refid。
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `mode` | string | `viewport`（默认，视口内元素，token 最省）/ `clean`（全页面，用于找视口外元素） |
+| `compact` | boolean | 删除空分支，默认开启 |
+| `interactive` | boolean | 仅保留有 ref 的控件和语义节点，默认关闭 |
+| `depth` | integer | 最大输出深度，根节点深度为 0 |
+| `selector` | string | 只输出匹配第一个 CSS 元素的子树（JVM CDP） |
+| `urls` | boolean | 包含链接的 href，默认关闭 |
 | `pageId` | string | 目标 tab |
 
 ### browser_act
 
-交互收口，一个工具覆盖所有操作。结果带验证信息（如 `ok (hit #submitBtn)`、
-`FAILED: hit #overlay, expected #button (occluded?)`）——通常无需重新 snapshot 即可判断成败。
+交互工具。普通 JVM 点击在派发 CDP 鼠标事件前解析当前节点并检查遮挡。提交、导航等结果可用 `browser_get` 或 `browser_observe` 读取。
 
 | `action` | 必需参数 | 说明 |
 |---|---|---|
-| `click` | `refid` | 物理点击（CDP 鼠标事件）；被遮挡时自动降级 DOM click（`fallbackJs=false` 关闭） |
+| `click` | `refid` | CDP 鼠标事件。仅当显式传入 `fallbackJs=true` 时允许遮挡后改用 DOM click |
 | `type` | `refid`, `text` | 点击聚焦 → 逐字符物理键入（30-150ms 随机延迟，拟人） |
 | `fill` | `refid`, `text` | JS 设值 + 回读验证（长文本用它，不用 `type`） |
 | `select` | `refid`, `text` | `<select>` 选中匹配 option |
@@ -129,6 +133,16 @@ browser_tabs(close_others)           → 收尾清理
 | `wait_for` | `text` / `textGone` / `urlPattern`（至少一个） | 200ms 轮询等待条件，AND 组合，默认 10s 上限（`timeoutMs` 可调，最大 60s） |
 | `reload` | — | 重新加载当前页（之后需重新 snapshot） |
 | `wait` | `ms` | 纯等待（≤10s），能用 `wait_for` 时优先 `wait_for` |
+
+### browser_get
+
+通过快照的 `refid` 读取当前 DOM 元素，返回文本、值、勾选和禁用状态、视口坐标，以及可选的指定 DOM 属性。
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `refid` | string | 快照中的目标元素引用 |
+| `attribute` | string | 可选属性名，例如 `href` 或 `aria-expanded` |
+| `pageId` | string | 目标 tab，缺省为活跃 tab |
 
 ### browser_observe
 
@@ -169,11 +183,11 @@ browser_tabs(close_others)           → 收尾清理
 - 失败：`isError=true`，文本以 `ERROR:` 开头——**错误是给 AI 读的数据，不是协议错误**
 - `STALE_REFID`：refid 失效（导航/动态更新后），指引重新 snapshot
 - `ElementNotFoundException` / `IllegalArgumentException` 等同样落为 isError 文本
-- snapshot 文本超长截断至 80k 字符并标注
+- snapshot 接近 80,000 字符时省略完整节点并标记 `truncated: true`
 
 ## 刻意不暴露的能力
 
-- **selector 定位器全家**（getByRole/getByText/...）：refid 工作流替代；`fill/select` 内部使用
+- **selector 定位器全家**（getByRole/getByText/...）：工具使用快照中的 refid
 - **手动 js 系列**（jsClick/jsFill/...）：遮挡降级自动化，AI 不选变体
 - **坐标点击**（clickByCoordinates）：实测 refid 路径严格更优（遮挡检测/无坐标系换算/token），坐标仅保留给滚动兜底
 - **executeCdp**：留给宿主逃生舱，不给 AI

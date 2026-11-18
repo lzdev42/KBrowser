@@ -42,7 +42,13 @@ data class AxNode(
      * parent's visual bounds, so coordinate containment assigns the wrong parent; childIds
      * provide the correct hierarchy.
      */
-    val childIds: List<String> = emptyList()
+    val childIds: List<String> = emptyList(),
+    val backendNodeId: Long? = null,
+    val documentBackendNodeId: Long? = null,
+    val documentLoaderId: String? = null,
+    val ignored: Boolean = false,
+    val state: Map<String, String> = emptyMap(),
+    val hint: String? = null
 )
 
 @Serializable

@@ -3,26 +3,30 @@ package xyz.kbrowser.jcef
 import kotlinx.serialization.json.*
 import xyz.kbrowser.webview.AxNode
 import xyz.kbrowser.webview.AxTreeData
+import xyz.kbrowser.webview.cdpPayload
+import xyz.kbrowser.webview.cdpRuntimeValue
+import xyz.kbrowser.webview.cdpLoaderId
+import org.cef.browser.CefBrowser
+import java.util.WeakHashMap
 import java.util.concurrent.TimeUnit
 
-/**
- * Fetches the full accessibility tree plus node coordinates over CDP.
- *
- * Strategy:
- * 1. CDP Accessibility.getFullAXTree  → semantic info (role / name / backendDOMNodeId)
- * 2. One CDP Runtime.evaluate call    → batched getBoundingClientRect coordinates for
- *    all nodes (keyed by backendDOMNodeId, resolved to objectId via DOM.resolveNode,
- *    then queried in bulk via Runtime.callFunctionOn)
- *
- * No persistent JS is injected, so page CSP does not apply and page state is untouched.
- */
+/** Fetches the AX hierarchy and enriches DOM-backed nodes with viewport and locator metadata. */
 object KBCefAxTreeFetcher {
 
     private const val TIMEOUT_SEC = 15L
     private const val BOX_TIMEOUT_SEC = 5L
     private const val BATCH_SIZE = 80
+    private val AX_STATES = setOf("level", "checked", "expanded", "selected", "disabled", "required")
 
-    fun fetch(browser: org.cef.browser.CefBrowser): AxTreeData {
+    private class DocumentRefs {
+        var loader: String? = null
+        var next = 1L
+        val refs = mutableMapOf<Int, String>()
+    }
+
+    private val browserRefs = WeakHashMap<CefBrowser, DocumentRefs>()
+
+    fun fetch(browser: CefBrowser): AxTreeData {
         // In JBR remote mode the CefBrowser is a RemoteBrowser whose native peer is
         // created asynchronously in the cef_server process. Wait until
         // isNativeBrowserCreated(), otherwise addDevToolsMessageObserver returns null,
@@ -40,6 +44,9 @@ object KBCefAxTreeFetcher {
         if (pageInfo == null) {
             return AxTreeData()
         }
+
+        val loader = documentLoader(devTools) ?: return AxTreeData()
+        val documentId = documentId(devTools) ?: return AxTreeData()
 
         val axJson = try {
             devTools.executeDevToolsMethod("Accessibility.getFullAXTree", "{}")
@@ -61,76 +68,116 @@ object KBCefAxTreeFetcher {
             ?: axRoot["result"]?.jsonObject?.get("result")?.jsonObject?.get("nodes")?.jsonArray
             ?: return AxTreeData()
 
-        // Do not filter out nodes with an empty role: plain containers (div/span/p)
-        // may have an empty or "none" role but are still valid DOM nodes that must
-        // be included in the result.
         data class SemNode(
             val nodeId: String,
-            val backendNodeId: Int,
+            val backendNodeId: Int?,
             val role: String,
             val name: String,
-            val childIds: List<String>
+            val childIds: List<String>,
+            val ignored: Boolean,
+            val state: Map<String, String>
         )
-        val childToParentMap = mutableMapOf<String, String>()
-        for (node in axNodes) {
-            val parentId = node.jsonObject["nodeId"]?.jsonPrimitive?.contentOrNull ?: continue
-            val childIds = node.jsonObject["childIds"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: continue
-            for (childId in childIds) {
-                childToParentMap[childId] = parentId
-            }
-        }
 
-        val allAxNodesMap = axNodes.associateBy { it.jsonObject["nodeId"]?.jsonPrimitive?.contentOrNull ?: "" }
-
-        fun isValidSemNode(nodeId: String): Boolean {
-            val nodeObj = allAxNodesMap[nodeId]?.jsonObject ?: return false
-            val isIgnored = nodeObj["ignored"]?.jsonPrimitive?.booleanOrNull == true
-            val backendId = nodeObj["backendDOMNodeId"]?.jsonPrimitive?.intOrNull
-            return !isIgnored && backendId != null
-        }
-
-        val resolvedChildrenMap = mutableMapOf<String, MutableList<String>>()
-        for (node in axNodes) {
-            val nodeId = node.jsonObject["nodeId"]?.jsonPrimitive?.contentOrNull ?: continue
-            if (!isValidSemNode(nodeId)) continue
-
-            var ancestorId = childToParentMap[nodeId]
-            var steps = 0
-            while (ancestorId != null && !isValidSemNode(ancestorId) && steps < 200) {
-                ancestorId = childToParentMap[ancestorId]
-                steps++
-            }
-
-            if (ancestorId != null && isValidSemNode(ancestorId)) {
-                resolvedChildrenMap.getOrPut(ancestorId) { mutableListOf() }.add(nodeId)
-            }
-        }
-
-        val semNodes = mutableListOf<SemNode>()
-        for (node in axNodes) {
+        val semNodes = axNodes.mapNotNull { node ->
             val obj = node.jsonObject
-            if (obj["ignored"]?.jsonPrimitive?.booleanOrNull == true) continue
-            val backendNodeId = obj["backendDOMNodeId"]?.jsonPrimitive?.intOrNull ?: continue
-            val role = obj["role"]?.jsonObject?.get("value")?.jsonPrimitive?.contentOrNull ?: ""
-            val name = obj["name"]?.jsonObject?.get("value")?.jsonPrimitive?.contentOrNull ?: ""
-            val nodeId = obj["nodeId"]?.jsonPrimitive?.contentOrNull ?: ""
-            val resolvedChildIds = resolvedChildrenMap[nodeId] ?: emptyList()
-            semNodes.add(SemNode(nodeId, backendNodeId, role, name, resolvedChildIds))
+            val nodeId = obj["nodeId"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val properties = obj["properties"]?.jsonArray.orEmpty().mapNotNull { property ->
+                val field = property.jsonObject
+                val name = field["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                if (name !in AX_STATES) return@mapNotNull null
+                val value = field["value"]?.jsonObject?.get("value") as? JsonPrimitive
+                value?.contentOrNull?.let { name to it }
+            }.toMap().toMutableMap()
+            (obj["value"]?.jsonObject?.get("value") as? JsonPrimitive)?.contentOrNull?.let {
+                properties["value"] = it
+            }
+            val role = obj["role"]?.jsonObject?.get("value")?.jsonPrimitive?.contentOrNull.orEmpty()
+            SemNode(
+                nodeId, obj["backendDOMNodeId"]?.jsonPrimitive?.intOrNull,
+                if (role == "IframePresentational") "Iframe" else role,
+                obj["name"]?.jsonObject?.get("value")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                obj["childIds"]?.jsonArray.orEmpty().mapNotNull { it.jsonPrimitive.contentOrNull },
+                obj["ignored"]?.jsonPrimitive?.booleanOrNull == true,
+                properties
+            )
+        }
+        val nodeIdToRefid = synchronized(browserRefs) {
+            val state = browserRefs.getOrPut(browser) { DocumentRefs() }
+            if (state.loader != loader) {
+                state.loader = loader
+                state.refs.clear()
+            }
+            val claimedBackendIds = mutableSetOf<Int>()
+            semNodes.associate { sem ->
+                val backendId = sem.backendNodeId
+                val refid = if (backendId != null && !sem.ignored && sem.role != "InlineTextBox" &&
+                    sem.role != "StaticText" && claimedBackendIds.add(backendId)
+                ) state.refs.getOrPut(backendId) { "r${state.next++}" } else "ax_${sem.nodeId}"
+                sem.nodeId to refid
+            }
+        }
+        val resultNodes = mutableMapOf<String, AxNode>()
+        for (sem in semNodes) {
+            val refid = nodeIdToRefid.getValue(sem.nodeId)
+            val childRefids = sem.childIds.mapNotNull(nodeIdToRefid::get)
+            resultNodes[sem.nodeId] = AxNode(
+                refid = refid, role = sem.role, text = sem.name, isVisible = false,
+                nodeId = sem.nodeId, childIds = childRefids, childCount = childRefids.size,
+                backendNodeId = sem.backendNodeId?.toLong(), documentBackendNodeId = documentId,
+                state = sem.state, ignored = sem.ignored, documentLoaderId = loader
+            )
         }
 
-        if (semNodes.isEmpty()) return AxTreeData(
-            url = pageInfo.url, innerWidth = pageInfo.innerWidth,
-            innerHeight = pageInfo.innerHeight
-        )
+        val selectorFn = """
+            function() {
+                if (this.nodeType !== 1) return {};
+                const selector = (${xyz.kbrowser.webview.JsScripts.BUILD_SELECTOR_CALL_FN}).call(this);
+                const css = this.ownerDocument.defaultView.getComputedStyle(this);
+                const parent = this.parentElement;
+                const pointer = css.cursor === 'pointer' &&
+                    (!parent || this.ownerDocument.defaultView.getComputedStyle(parent).cursor !== 'pointer');
+                const tab = this.hasAttribute('tabindex') && this.tabIndex >= 0;
+                const action = this.hasAttribute('onclick') || this.onclick || pointer ? 'clickable'
+                    : this.isContentEditable && !parent?.isContentEditable ? 'editable'
+                    : tab ? 'focusable' : null;
+                const icon = this.querySelector('svg use, svg[data-icon], svg[id]');
+                const iconName = icon?.getAttribute('href')?.split('#').pop()
+                    || icon?.getAttribute('data-icon') || icon?.id;
+                const key = ['data-testid', 'name', 'id'].find(k => /^(?!.*\d{3})[a-z][\w-]*$/i.test(this.getAttribute(k) || ''));
+                const hint = [iconName && 'icon:' + iconName, key && key + ':' + this.getAttribute(key)]
+                    .filter(Boolean).map(value => value.slice(0, 48)).join('; ');
+                const input = action && this.matches('label, div') &&
+                    this.querySelector('input[type="radio"], input[type="checkbox"]');
+                let hiddenType, hiddenChecked;
+                if (input) {
+                    const style = this.ownerDocument.defaultView.getComputedStyle(input);
+                    if (input.hidden || style.display === 'none' || style.visibility === 'hidden') {
+                        hiddenType = input.type;
+                        hiddenChecked = input.indeterminate ? 'mixed' : String(input.checked);
+                    }
+                }
+                const rect = this.getBoundingClientRect();
+                const win = this.ownerDocument.defaultView;
+                const hit = this.ownerDocument.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+                const blocked = hit && hit !== this && !this.contains(hit) &&
+                    !(hit.control === this || hit.closest('label')?.control === this);
+                return {
+                    selector, interaction: action, hint, hiddenType, hiddenChecked,
+                    label: action ? (this.innerText || this.getAttribute('aria-label') || '').trim().slice(0, 100) : '',
+                    blocked: !!blocked,
+                    x: rect.x + win.scrollX, y: rect.y + win.scrollY, width: rect.width, height: rect.height
+                };
+            }
+        """.trimIndent()
 
-        val resultNodes = mutableListOf<AxNode>()
-
-        val selectorFn = xyz.kbrowser.webview.JsScripts.BUILD_SELECTOR_CALL_FN
-
-        val backendIdToRefid = semNodes.associate { it.backendNodeId to "r${it.backendNodeId}" }
-        val nodeIdToRefid = semNodes.associate { it.nodeId to "r${it.backendNodeId}" }
-
-        for (batch in semNodes.chunked(BATCH_SIZE)) {
+        val backendIdToRefid = semNodes.mapNotNull { sem ->
+            val refid = nodeIdToRefid.getValue(sem.nodeId)
+            sem.backendNodeId?.takeIf { refid.startsWith("r") }?.let { it to refid }
+        }.toMap()
+        val enrichable = semNodes.filter {
+            it.backendNodeId != null && (!it.ignored || it.role == "StaticText") && it.role != "InlineTextBox"
+        }
+        for (batch in enrichable.chunked(BATCH_SIZE)) {
             val boxFutures = batch.map { sem ->
                 sem to devTools.executeDevToolsMethod(
                     "DOM.getBoxModel",
@@ -155,50 +202,47 @@ object KBCefAxTreeFetcher {
                 val (_, describeFuture) = describeFutures[i]
                 val (_, resolveFuture) = resolveFutures[i]
 
-                val boxJson = try {
-                    boxFuture.get(BOX_TIMEOUT_SEC, TimeUnit.SECONDS)
-                } catch (e: Exception) { continue } ?: continue
-
-                val boxRoot = Json.parseToJsonElement(boxJson).jsonObject
-                val model = boxRoot["model"]?.jsonObject
-                    ?: boxRoot["result"]?.jsonObject?.get("model")?.jsonObject
-                    ?: boxRoot["result"]?.jsonObject?.get("result")?.jsonObject?.get("model")?.jsonObject
-                    ?: continue
-
-                val content = model["content"]?.jsonArray ?: continue
-                if (content.size < 8) continue
-
-                val x = content[0].jsonPrimitive.double.toInt()
-                val y = content[1].jsonPrimitive.double.toInt()
-                val w = (content[4].jsonPrimitive.double - content[0].jsonPrimitive.double).toInt()
-                val h = (content[5].jsonPrimitive.double - content[1].jsonPrimitive.double).toInt()
-                val isVisible = w > 0 && h > 0
+                val boxJson = try { boxFuture.get(BOX_TIMEOUT_SEC, TimeUnit.SECONDS) } catch (_: Exception) { null }
+                val model = boxJson?.let { cdpPayload(it, "model") }?.get("model") as? JsonObject
+                val content = (model?.get("content") as? JsonArray)?.takeIf { it.size >= 8 }
+                val x = content?.get(0)?.jsonPrimitive?.double?.toInt() ?: 0
+                val y = content?.get(1)?.jsonPrimitive?.double?.toInt() ?: 0
+                val w = content?.let { (it[4].jsonPrimitive.double - it[0].jsonPrimitive.double).toInt() } ?: 0
+                val h = content?.let { (it[5].jsonPrimitive.double - it[1].jsonPrimitive.double).toInt() } ?: 0
 
                 val meta = parseDescribeNodeResponse(describeFuture)
 
-                val selector: String = try {
+                val dom = try {
                     val resolveJson = resolveFuture.get(BOX_TIMEOUT_SEC, TimeUnit.SECONDS)
-                    val objectId = if (resolveJson != null) {
-                        val r = Json.parseToJsonElement(resolveJson).jsonObject
-                        r["object"]?.jsonObject?.get("objectId")?.jsonPrimitive?.content
-                            ?: r["result"]?.jsonObject?.get("object")?.jsonObject?.get("objectId")?.jsonPrimitive?.content
-                            ?: r["result"]?.jsonObject?.get("result")?.jsonObject?.get("object")?.jsonObject?.get("objectId")?.jsonPrimitive?.content
-                    } else null
-
-                    if (objectId != null) {
-                        val escapedObjId = Json.encodeToString(JsonPrimitive(objectId))
-                        val callJson = devTools.executeDevToolsMethod(
-                            "Runtime.callFunctionOn",
-                            """{"objectId":$escapedObjId,"functionDeclaration":${Json.encodeToString(JsonPrimitive(selectorFn))},"returnByValue":true}"""
-                        ).get(BOX_TIMEOUT_SEC, TimeUnit.SECONDS)
-                        if (callJson != null) {
-                            val cr = Json.parseToJsonElement(callJson).jsonObject
-                            cr["result"]?.jsonObject?.get("value")?.jsonPrimitive?.contentOrNull
-                                ?: cr["result"]?.jsonObject?.get("result")?.jsonObject?.get("value")?.jsonPrimitive?.contentOrNull
-                                ?: ""
-                        } else ""
-                    } else ""
-                } catch (_: Exception) { "" }
+                    val objectId = resolveJson?.let { cdpPayload(it, "object") }?.get("object")
+                        ?.jsonObject?.get("objectId")?.jsonPrimitive?.contentOrNull
+                    if (objectId == null) null else {
+                        val escapedId = JsonPrimitive(objectId).toString()
+                        try {
+                            val callJson = devTools.executeDevToolsMethod(
+                                "Runtime.callFunctionOn",
+                                """{"objectId":$escapedId,"functionDeclaration":${JsonPrimitive(selectorFn)},"returnByValue":true}"""
+                            ).get(BOX_TIMEOUT_SEC, TimeUnit.SECONDS)
+                            callJson?.let(::cdpRuntimeValue) as? JsonObject
+                        } finally {
+                            devTools.executeDevToolsMethod("Runtime.releaseObject", """{"objectId":$escapedId}""")
+                        }
+                    }
+                } catch (_: Exception) { null }
+                val state = sem.state.toMutableMap()
+                dom?.get("interaction")?.jsonPrimitive?.contentOrNull?.let { state["interaction"] = it }
+                dom?.get("hiddenChecked")?.jsonPrimitive?.contentOrNull?.let { state["checked"] = it }
+                val role = if (sem.role == "LabelText" || sem.role == "generic") {
+                    dom?.get("hiddenType")?.jsonPrimitive?.contentOrNull ?: sem.role
+                } else sem.role
+                val name = sem.name.ifBlank { dom?.get("label")?.jsonPrimitive?.contentOrNull.orEmpty() }
+                val docX = dom?.get("x")?.jsonPrimitive?.doubleOrNull?.toInt() ?: x
+                val docY = dom?.get("y")?.jsonPrimitive?.doubleOrNull?.toInt() ?: y
+                val width = dom?.get("width")?.jsonPrimitive?.doubleOrNull?.toInt() ?: w
+                val height = dom?.get("height")?.jsonPrimitive?.doubleOrNull?.toInt() ?: h
+                val centerX = docX + width / 2
+                val centerY = docY + height / 2
+                val hasGeometry = width > 0 && height > 0
 
                 // Occlusion is checked only for interactive nodes; containers are skipped,
                 // since being covered by a child at their center point is normal.
@@ -209,9 +253,9 @@ object KBCefAxTreeFetcher {
                     meta.tagName.lowercase() in interactiveTags ||
                     meta.attributes.containsKey("onclick") ||
                     meta.attributes.containsKey("tabindex")
-                val occludedBy: String? = if (isVisible && isInteractive) {
-                    val viewportCx = x + w / 2 - pageInfo.scrollX
-                    val viewportCy = y + h / 2 - pageInfo.scrollY
+                val occludedBy: String? = if (hasGeometry && (isInteractive || "interaction" in state) && dom?.get("blocked")?.jsonPrimitive?.booleanOrNull == true) {
+                    val viewportCx = centerX - pageInfo.scrollX
+                    val viewportCy = centerY - pageInfo.scrollY
                     try {
                         val locJson = devTools.executeDevToolsMethod(
                             "DOM.getNodeForLocation",
@@ -223,42 +267,24 @@ object KBCefAxTreeFetcher {
                                 ?: locRoot["result"]?.jsonObject?.get("backendNodeId")?.jsonPrimitive?.intOrNull
                                 ?: locRoot["result"]?.jsonObject?.get("result")?.jsonObject?.get("backendNodeId")?.jsonPrimitive?.intOrNull
                             if (topBackendId != null && topBackendId != sem.backendNodeId) {
-                                backendIdToRefid[topBackendId] ?: "r$topBackendId"
+                                backendIdToRefid[topBackendId] ?: "backend:$topBackendId"
                             } else null
                         } else null
                     } catch (_: Exception) { null }
                 } else null
 
-                // childIds reference AX nodeIds; drop the ones with no mapping
-                // (ignored nodes, which are not in the result set)
-                val childRefids = sem.childIds.mapNotNull { cid -> nodeIdToRefid[cid] }
-
-                resultNodes.add(
-                    AxNode(
-                        refid      = "r${sem.backendNodeId}",
-                        tagName    = meta.tagName,
-                        role       = sem.role,
-                        id         = meta.id,
-                        className  = meta.className,
-                        text       = sem.name,
-                        isVisible  = isVisible,
-                        x          = x,
-                        y          = y,
-                        width      = w,
-                        height     = h,
-                        centerX    = x + w / 2,
-                        centerY    = y + h / 2,
-                        childCount = childRefids.size,
-                        attributes = meta.attributes,
-                        selector   = selector,
-                        occludedBy = occludedBy,
-                        nodeId     = sem.nodeId,
-                        childIds   = childRefids
-                    )
+                resultNodes[sem.nodeId] = resultNodes.getValue(sem.nodeId).copy(
+                    tagName = meta.tagName, id = meta.id, className = meta.className,
+                    role = role, text = name, state = state,
+                    isVisible = hasGeometry, x = docX, y = docY, width = width, height = height,
+                    centerX = centerX, centerY = centerY,
+                    attributes = meta.attributes, selector = dom?.get("selector")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    occludedBy = occludedBy, hint = dom?.get("hint")?.jsonPrimitive?.contentOrNull?.ifBlank { null }
                 )
             }
         }
 
+        if (documentLoader(devTools) != loader) return AxTreeData()
         return AxTreeData(
             url             = pageInfo.url,
             innerWidth      = pageInfo.innerWidth,
@@ -269,11 +295,27 @@ object KBCefAxTreeFetcher {
             documentHeight  = pageInfo.docHeight,
             devicePixelRatio = pageInfo.dpr,
             totalElements   = resultNodes.size,
-            visibleElements = resultNodes.count { it.isVisible },
-            hiddenElements  = resultNodes.count { !it.isVisible },
+            visibleElements = resultNodes.values.count { it.isVisible },
+            hiddenElements  = resultNodes.values.count { !it.isVisible },
             iframeCount     = pageInfo.iframeCount,
-            nodes           = resultNodes
+            nodes           = resultNodes.values.toList()
         )
+    }
+
+    private fun documentLoader(devTools: org.cef.browser.CefDevToolsClient): String? = try {
+        devTools.executeDevToolsMethod("Page.getFrameTree", "{}")
+            .get(TIMEOUT_SEC, TimeUnit.SECONDS)?.let(::cdpLoaderId)
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun documentId(devTools: org.cef.browser.CefDevToolsClient): Long? = try {
+        val response = devTools.executeDevToolsMethod("DOM.getDocument", """{"depth":0}""")
+            .get(TIMEOUT_SEC, TimeUnit.SECONDS)
+        response?.let { cdpPayload(it, "root") }?.get("root")?.jsonObject
+            ?.get("backendNodeId")?.jsonPrimitive?.longOrNull
+    } catch (_: Exception) {
+        null
     }
 
     private data class NodeMeta(
