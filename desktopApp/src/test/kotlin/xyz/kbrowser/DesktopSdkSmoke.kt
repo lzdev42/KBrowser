@@ -18,11 +18,14 @@ import xyz.kbrowser.webview.JvmWebView
 import xyz.kbrowser.webview.KBPage
 import xyz.kbrowser.webview.KBrowser
 import xyz.kbrowser.webview.OperationResult
+import xyz.kbrowser.webview.PageReadFormat
 import xyz.kbrowser.webview.SnapshotMode
 import xyz.kbrowser.webview.SnapshotOptions
 import xyz.kbrowser.webview.debug.DialogType
 import xyz.kbrowser.webview.initializeKBrowser
 import xyz.kbrowser.webview.isAutomationActive
+import xyz.kbrowser.webview.toTextSnapshot
+import xyz.kbrowser.webview.toYamlSnapshot
 import org.cef.CefApp
 import java.nio.file.Files
 import javax.swing.JFrame
@@ -90,6 +93,17 @@ private suspend fun runSdkSmoke(useOsr: Boolean, mount: Boolean) {
 private suspend fun verify(page: KBPage) {
     val names = setOf("浮窗", "加载更多列表", "横向列表", "浮窗页脚", "提交", "原生提示", "原生确认", "原生输入", "礼品包装")
     page.waitFor(selector = "#popup")
+    val reading = page.readPage()
+    check(reading.title == "KBPage SDK smoke" && reading.url.endsWith(".html"))
+    check("# Reading guide" in reading.content && "Visible & current" in reading.content)
+    check("- First item" in reading.content && "    println(1)" in reading.content)
+    check("https://example.test/docs" in reading.content)
+    check("Hidden content" !in reading.content && "Navigation chrome" !in reading.content)
+    val plain = page.readPage(PageReadFormat.TEXT, "#reading")
+    check(plain.content.startsWith("Reading guide") && "Visible & current" in plain.content)
+    check("https://example.test/docs" !in plain.content)
+    check(page.readPage(maxCharacters = 8).let { it.truncated && it.content.length <= 8 })
+    check(runCatching { page.readPage(selector = "#no-such-section") }.exceptionOrNull() is IllegalArgumentException)
     // Native windows can report load complete before Chromium publishes their AX tree.
     val refs = withTimeout(10_000) {
         var result: Map<String, String>
@@ -98,6 +112,7 @@ private suspend fun verify(page: KBPage) {
             result = snapshot.rawTree.nodes
                 .filter { !it.ignored && it.text in names && "refid: \"${it.refid}\"" in snapshot.yaml }
                 .associate { it.text to it.refid }
+            check(result.values.all { "[ref=$it]" in snapshot.text })
             if (!result.keys.containsAll(names)) delay(75)
         } while (!result.keys.containsAll(names))
         result
@@ -118,6 +133,7 @@ private suspend fun verify(page: KBPage) {
     check(page.positions() == zero.copy(page = 250, popup = 50))
     check(page.scroll(list, 0, 2000).success)
     page.waitFor(selector = "#loaded")
+    check("Loaded result" in page.readPage(PageReadFormat.TEXT, "#results").content)
     val loaded = page.positions()
     check(loaded.list > 0 && loaded == zero.copy(page = 250, popup = 50, list = loaded.list, loaded = 1))
     check(page.scroll(wide, 100, 0).success)
@@ -135,6 +151,14 @@ private suspend fun verify(page: KBPage) {
 
     val intercepted = page.click(submit)
     check(intercepted is OperationResult.Failure && "intercepted" in intercepted.reason) { intercepted }
+    val rawTree = page.snapshot(SnapshotMode.CLEAN).rawTree
+    val withBlocker = rawTree.copy(nodes = rawTree.nodes.map { node ->
+        if (node.refid == submit) node.copy(occludedBy = "backend:314") else node
+    })
+    check(withBlocker.toTextSnapshot(SnapshotMode.CLEAN).lineSequence().any {
+        "[ref=$submit]" in it && "[occludedBy=backend:314]" in it
+    })
+    check("occludedBy: \"backend:314\"" in withBlocker.toYamlSnapshot(SnapshotMode.CLEAN))
     check(page.evaluateJavascript("window.hits") == "0")
     page.evaluateJavascript("document.getElementById('blocker').remove()")
 
@@ -195,6 +219,7 @@ private val TEST_PAGE = """
     #actions { position: fixed; left: 600px; top: 100px; display: flex; gap: 16px; height: 42px; }
     #blocker { position: absolute; z-index: 1; left: 0; top: 0; width: 96px; height: 42px; background: white; }
     #submit { width: 96px; }
+    #reading { position: absolute; top: 1500px; }
     </style>
     <section id="popup" role="dialog" aria-label="浮窗">
       <section id="results" aria-label="加载更多列表"><div style="height: 500px">Initial results</div></section>
@@ -209,6 +234,16 @@ private val TEST_PAGE = """
       <button onmousedown="window.promptAnswer = prompt('SDK test prompt')">原生输入</button>
       <input id="gift" type="checkbox" aria-label="礼品包装">
     </section>
+    <nav>Navigation chrome</nav>
+    <main id="reading">
+      <h1>Reading guide</h1>
+      <p>Visible &amp; current <a href="https://example.test/docs">documentation</a></p>
+      <p style="display:none">Hidden content</p>
+      <ul><li>First item</li><li>Second item</li></ul>
+      <pre><code>fun run() {
+        println(1)
+    }</code></pre>
+    </main>
     <script>
     alert('SDK startup alert');
     document.body.dataset.startupAlertReturned = '';

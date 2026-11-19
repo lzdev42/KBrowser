@@ -34,7 +34,7 @@
 
 ```toml
 [versions]
-kbrowser = "0.2.1"
+kbrowser = "0.2.2"
 
 [libraries]
 kbrowser = { module = "io.github.lzdev42:kbrowser", version.ref = "kbrowser" }
@@ -212,7 +212,7 @@ fun main() = ComposeViewport {
 
 ### AI Agent 工具层
 
-给 AI agent 用？不用把几十个 API 暴露给模型——[`BrowserTools`](docs/AI_Tools.md) 把自动化能力收敛为 **7 个工具**（navigate / navigate_back / snapshot / act / get / observe / tabs），refid 句柄 + 遮挡自动降级 + 错误即数据。宿主内嵌注册（`listSpecs()` + `call()`），详见 [AI_Tools.md](docs/AI_Tools.md)。demo 里另带一个 MCP stdio 模式，但它是**调试后门**（用 AI 助手调试 KBrowser 本身用的），不是库功能。
+给 AI agent 用？不用把几十个 API 暴露给模型——[`BrowserTools`](docs/AI_Tools.md) 把自动化能力收敛为 **8 个工具**（navigate / navigate_back / snapshot / read / act / get / observe / tabs），refid 句柄 + 遮挡自动降级 + 错误即数据。宿主内嵌注册（`listSpecs()` + `call()`），详见 [AI_Tools.md](docs/AI_Tools.md)。demo 里另带一个 MCP stdio 模式，但它是**调试后门**（用 AI 助手调试 KBrowser 本身用的），不是库功能。
 
 ---
 

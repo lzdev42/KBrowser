@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -12,6 +13,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import xyz.kbrowser.webview.KBPage
 import xyz.kbrowser.webview.OperationResult
+import xyz.kbrowser.webview.PageReadFormat
 import xyz.kbrowser.webview.SnapshotMode
 import xyz.kbrowser.webview.SnapshotOptions
 import java.util.Base64
@@ -22,7 +24,8 @@ import java.util.Base64
  *
  * - browser_navigate      : loadUrl (+ optional newTab), returns snapshot automatically
  * - browser_navigate_back : history back, returns snapshot
- * - browser_snapshot      : AX tree as compact YAML; refids are the only element handle
+ * - browser_snapshot      : AX tree as compact text; refids are the only element handle
+ * - browser_read          : rendered main content as Markdown or plain text
  * - browser_act           : one dispatcher for click/type/fill/press/select/hover/scroll/
  *                           drag/upload/dialog/wait_for/wait
  * - browser_get           : live text, value, state, geometry or a named DOM attribute by ref
@@ -47,7 +50,7 @@ class BrowserTools(private val session: BrowserToolSession) {
 
     private val SPECS: List<ToolSpec> = buildList {
         add(ToolSpec("browser_navigate",
-            "Navigate to a URL and wait until loaded. Returns the page snapshot (compact YAML with refids) automatically. Set newTab=true to open in a new tab (returns its pageId).",
+            "Navigate to a URL and wait until loaded. Returns the page snapshot (compact text with refids) automatically. Set newTab=true to open in a new tab (returns its pageId).",
             schema {
                 prop("url", "string", "Absolute URL to load", required = true)
                 prop("newTab", "boolean", "Open in a new managed tab instead of the active one (default false)")
@@ -59,7 +62,7 @@ class BrowserTools(private val session: BrowserToolSession) {
                 prop("pageId", "string", "Target tab; omitted = active tab")
             }))
         add(ToolSpec("browser_snapshot",
-            "Capture the page as semantic YAML. Pass emitted refids to browser_act or browser_get. Do this first if you have not navigated yet, and re-do it after page changes (refids may go stale).",
+            "Capture the page as compact semantic text. Pass emitted refids to browser_act or browser_get. Do this first if you have not navigated yet, and re-do it after page changes (refids may go stale).",
             schema {
                 prop("mode", "string", "viewport = visible elements only (default, token-efficient); clean = whole page", enum = listOf("viewport", "clean"))
                 prop("compact", "boolean", "Remove empty branches (default true)")
@@ -67,6 +70,13 @@ class BrowserTools(private val session: BrowserToolSession) {
                 prop("depth", "integer", "Maximum output depth, where roots are depth 0")
                 prop("selector", "string", "Limit the snapshot to the first matching CSS subtree")
                 prop("urls", "boolean", "Include href for links (default false)")
+                prop("pageId", "string", "Target tab; omitted = active tab")
+            }))
+        add(ToolSpec("browser_read",
+            "Read the current page's rendered content as Markdown or plain text for summarizing or extracting information. Use browser_snapshot to find elements to interact with.",
+            schema {
+                prop("format", "string", "markdown (default) or text", enum = listOf("markdown", "text"))
+                prop("selector", "string", "Read only the first matching CSS subtree. Omit to read main content.")
                 prop("pageId", "string", "Target tab; omitted = active tab")
             }))
         add(ToolSpec("browser_act",
@@ -164,6 +174,23 @@ class BrowserTools(private val session: BrowserToolSession) {
                     maxCharacters = MAX_TEXT
                 )
             )))
+            "browser_read" -> {
+                val page = session.resolve(args.str("pageId"))
+                val format = when (args.str("format")) {
+                    null, "markdown" -> PageReadFormat.MARKDOWN
+                    "text" -> PageReadFormat.TEXT
+                    else -> throw IllegalArgumentException("format must be markdown or text")
+                }
+                val result = page.readPage(format, args.str("selector"), MAX_TEXT)
+                listOf(ToolContent.Text(buildString {
+                    appendLine("pageId: ${JsonPrimitive(page.uuid)}")
+                    appendLine("url: ${JsonPrimitive(result.url)}")
+                    appendLine("title: ${JsonPrimitive(result.title)}")
+                    if (result.truncated) appendLine("truncated: true")
+                    appendLine()
+                    append(result.content)
+                }))
+            }
             "browser_act" -> act(args)
             "browser_get" -> {
                 val page = session.resolve(args.str("pageId"))
@@ -206,8 +233,8 @@ class BrowserTools(private val session: BrowserToolSession) {
         while (true) {
             val result = page.snapshot(if (mode == "clean") SnapshotMode.CLEAN else SnapshotMode.VIEWPORT, SnapshotOptions(maxCharacters = MAX_TEXT))
             if (result.rawTree.visibleElements > 0 || attempts >= 6) {
-                val yaml = result.yaml
-                return "pageId: \"${page.uuid}\"\n$yaml"
+                val text = result.text
+                return "pageId: \"${page.uuid}\"\n$text"
             }
             attempts++
             delay(300)
@@ -225,8 +252,8 @@ class BrowserTools(private val session: BrowserToolSession) {
         mode: String,
         options: SnapshotOptions = SnapshotOptions(maxCharacters = MAX_TEXT)
     ): String {
-        val yaml = page.snapshot(if (mode == "clean") SnapshotMode.CLEAN else SnapshotMode.VIEWPORT, options).yaml
-        return "pageId: \"${page.uuid}\"\n$yaml"
+        val text = page.snapshot(if (mode == "clean") SnapshotMode.CLEAN else SnapshotMode.VIEWPORT, options).text
+        return "pageId: \"${page.uuid}\"\n$text"
     }
 
     // ── act ───────────────────────────────────────────────────────────────

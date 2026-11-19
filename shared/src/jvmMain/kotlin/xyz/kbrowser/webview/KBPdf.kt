@@ -6,6 +6,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -37,7 +38,18 @@ object KBPdf {
     suspend fun fromHtml(
         html: String,
         fonts: Map<String, ByteArray> = emptyMap()
+    ): ByteArray = fromHtml(html, fonts, waitForSelector = null)
+
+    /**
+     * Waits for [waitForSelector] before printing. When it is null, waits for
+     * the SVG in each standard Mermaid diagram container.
+     */
+    suspend fun fromHtml(
+        html: String,
+        fonts: Map<String, ByteArray> = emptyMap(),
+        waitForSelector: String?
     ): ByteArray = withContext(Dispatchers.IO) {
+        require(waitForSelector == null || waitForSelector.isNotBlank()) { "waitForSelector must not be blank" }
         check(KBrowser.useOsrMode) { "PDF export requires KBrowser to be initialized with OSR enabled" }
         KBCefApp.getInstance()
         val directory = Files.createTempDirectory("kbrowser-pdf-")
@@ -77,7 +89,14 @@ object KBPdf {
                 }
                 loaded.await()
                 val printBrowser = checkNotNull(browser)
-                prepareFonts(printBrowser, fonts)
+                val ready = withTimeoutOrNull(30_000) {
+                    prepareDocument(printBrowser, fonts, waitForSelector)
+                    true
+                }
+                check(ready == true) {
+                    val target = waitForSelector ?: "page resources and Mermaid SVGs"
+                    "Timed out waiting for PDF content: $target"
+                }
                 val settings = CefPdfPrintSettings().apply {
                     prefer_css_page_size = true
                     print_background = true
@@ -105,7 +124,7 @@ object KBPdf {
         }
     }
 
-    private suspend fun prepareFonts(browser: CefBrowser, fonts: Map<String, ByteArray>) {
+    private suspend fun prepareDocument(browser: CefBrowser, fonts: Map<String, ByteArray>, waitForSelector: String?) {
         val encoder = Base64.getEncoder()
         val sources = JsonArray(fonts.map { (family, bytes) ->
             require(family.isNotBlank() && bytes.isNotEmpty()) { "Each PDF font needs a family name and font data" }
@@ -113,6 +132,9 @@ object KBPdf {
         })
         val expression = """
             (async () => {
+                if (document.readyState !== 'complete') {
+                    await new Promise(resolve => window.addEventListener('load', resolve, { once: true }));
+                }
                 for (const [family, encoded] of $sources) {
                     try {
                         const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
@@ -123,6 +145,18 @@ object KBPdf {
                         return 'Could not load PDF font "' + family + '": ' + error.message;
                     }
                 }
+                const selector = ${waitForSelector?.let(::JsonPrimitive) ?: "null"};
+                const isReady = () => selector
+                    ? document.querySelector(selector) !== null
+                    : Array.from(document.querySelectorAll('.mermaid')).every(element =>
+                        element.matches('svg') || element.querySelector('svg > *') !== null);
+                while (!isReady()) {
+                    await new Promise(resolve => setTimeout(resolve, 50));
+                }
+                await Promise.allSettled(Array.from(document.images, image => {
+                    if (image.loading === 'lazy') image.loading = 'eager';
+                    return image.decode();
+                }));
                 document.documentElement.getBoundingClientRect();
                 await document.fonts.ready;
                 return null;
@@ -141,9 +175,9 @@ object KBPdf {
             }
         }
         val result = Json.parseToJsonElement(response).jsonObject
-        check("error" !in result && "exceptionDetails" !in result) { "Could not prepare PDF fonts: $result" }
+        check("error" !in result && "exceptionDetails" !in result) { "Could not prepare PDF content: $result" }
         val value = result.getValue("result").jsonObject["value"] as? JsonPrimitive
-        val fontError = value?.contentOrNull
-        check(fontError == null) { checkNotNull(fontError) }
+        val error = value?.contentOrNull
+        check(error == null) { checkNotNull(error) }
     }
 }

@@ -34,7 +34,7 @@ In `gradle/libs.versions.toml`:
 
 ```toml
 [versions]
-kbrowser = "0.2.1"
+kbrowser = "0.2.2"
 
 [libraries]
 kbrowser = { module = "io.github.lzdev42:kbrowser", version.ref = "kbrowser" }
@@ -212,7 +212,7 @@ Full API documentation: [docs/KBrowser_API_Reference.md](docs/KBrowser_API_Refer
 
 ### AI Agent Tool Layer
 
-Using KBrowser with AI agents? Don't expose dozens of APIs to the model — [`BrowserTools`](docs/AI_Tools.md) collapses the automation surface into **7 tools** (navigate / navigate_back / snapshot / act / get / observe / tabs) with refid handles, automatic occlusion fallback, and errors-as-data. Embed it in your host (`listSpecs()` + `call()`) — see [AI_Tools.md](docs/AI_Tools.md). The demo also ships an MCP stdio mode, but it is a **debug backdoor** for developing KBrowser itself with an AI assistant, not a feature of the library.
+Using KBrowser with AI agents? Don't expose dozens of APIs to the model — [`BrowserTools`](docs/AI_Tools.md) collapses the automation surface into **8 tools** (navigate / navigate_back / snapshot / read / act / get / observe / tabs) with refid handles, automatic occlusion fallback, and errors-as-data. Embed it in your host (`listSpecs()` + `call()`) — see [AI_Tools.md](docs/AI_Tools.md). The demo also ships an MCP stdio mode, but it is a **debug backdoor** for developing KBrowser itself with an AI assistant, not a feature of the library.
 
 ---
 

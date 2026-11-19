@@ -225,6 +225,24 @@ class KBPage(val webView: KBWebView) {
         }
     }
 
+    /**
+     * Reads the current rendered page as Markdown or plain text for an AI agent.
+     * A CSS [selector] can target a specific section. Otherwise, reading prefers the main content.
+     * The result includes the current URL, title, and whether [maxCharacters] was reached.
+     */
+    suspend fun readPage(
+        format: PageReadFormat = PageReadFormat.MARKDOWN,
+        selector: String? = null,
+        maxCharacters: Int = 80_000
+    ): PageReadResult {
+        require(selector == null || selector.isNotBlank()) { "selector must not be blank" }
+        require(maxCharacters > 0) { "maxCharacters must be positive" }
+        val result = withTimeout(10_000) { evaluateJavascript(pageReadScript(format, selector, maxCharacters)) }
+        val data = Json.parseToJsonElement(result).jsonObject
+        data["error"]?.jsonPrimitive?.contentOrNull?.let { throw IllegalArgumentException(it) }
+        return Json.decodeFromJsonElement<PageReadResult>(data)
+    }
+
     suspend fun clearCacheAndCookies() {
         withContext(Dispatchers.Main) {
             webView.clearCacheAndCookies()
@@ -638,13 +656,12 @@ class KBPage(val webView: KBWebView) {
     /**
      * Returns the current page state as a [SnapshotResult].
      *
-     * [mode] controls the YAML serialization:
-     * - [SnapshotMode.VIEWPORT]: viewport-only compact YAML for AI consumption.
-     * - [SnapshotMode.CLEAN]: full-page compact YAML (all nodes, cleaned but no viewport filtering).
+     * [mode] controls the scope of both output formats.
+     * [SnapshotMode.VIEWPORT] limits the view to the viewport and its semantic context.
+     * [SnapshotMode.CLEAN] includes cleaned nodes outside the viewport.
      *
-     * The returned [SnapshotResult] always contains both the YAML string ([SnapshotResult.yaml])
-     * and the raw [AxTreeData] ([SnapshotResult.rawTree]) from the same underlying fetch,
-     * so refids are guaranteed consistent between the two.
+     * [SnapshotResult.text], [SnapshotResult.yaml], and [SnapshotResult.rawTree] use the
+     * same capture and ref IDs.
      */
     suspend fun snapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): SnapshotResult =
         snapshot(mode, SnapshotOptions())
@@ -656,7 +673,7 @@ class KBPage(val webView: KBWebView) {
                 ?: error("Selector-scoped snapshots require the native CDP tree")
             snapshotScope(debug, requireNotNull(documentNode.documentBackendNodeId), requireNotNull(documentNode.documentLoaderId), selector)
         }
-        return SnapshotResult(rawTree.renderSnapshot(mode, options, scope), rawTree)
+        return rawTree.renderSnapshot(mode, options, scope)
     }
 
     /**

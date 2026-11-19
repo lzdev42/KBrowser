@@ -166,6 +166,8 @@ val pdfFromCustomHtml = KBPdf.fromHtml(customHtml, fonts = fonts)
 
 `KBPdf.fromHtml(html, fonts)` is a suspend function that prints a trusted HTML document or fragment to PDF bytes. The HTML can come from `KBMarkdown.toHtml` or the caller's own renderer. Control print layout with the HTML stylesheet, including `@page` for paper size and margins. PDF export requires initialized KBrowser with OSR enabled.
 
+PDF export waits for the document load, fonts, images, and the SVGs in standard `.mermaid` containers. For content mounted asynchronously, pass a CSS selector that exists only when rendering is ready, for example `KBPdf.fromHtml(html, waitForSelector = "[data-pdf-ready]")`. This selector takes the place of automatic Mermaid detection. If readiness takes more than 30 seconds after navigation completes, export fails with a timeout.
+
 `fonts` is optional. Its keys are the family names used by CSS and its values are font file bytes, such as TTF, OTF, or WOFF2. The custom HTML in this example references `'Report Mongolian'` in its styles. KBrowser loads the supplied fonts before printing. Installed fonts can be used from CSS without passing bytes.
 
 `KBPage` is the coroutine-based desktop JVM automation API. Create it with `KBrowser.newPage()`. Use [KBWebView](#2-kbwebview--ui-component-layer) to host web content on mobile.
@@ -209,11 +211,12 @@ Read `currentUrl`, `currentTitle`, `loadingState`, and `progress` through `page.
 
 | Method | Return value and usage |
 |---|---|
-| `suspend snapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): SnapshotResult` | Returns `yaml: String` and `rawTree: AxTreeData` from the same capture |
-| `suspend snapshot(mode: SnapshotMode, options: SnapshotOptions): SnapshotResult` | Applies the options below to the YAML. The raw tree still comes from the same capture |
+| `suspend snapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): SnapshotResult` | Returns `text: String`, `yaml: String`, and `rawTree: AxTreeData` from the same capture |
+| `suspend snapshot(mode: SnapshotMode, options: SnapshotOptions): SnapshotResult` | Applies the options below to both text formats. The raw tree still comes from the same capture |
+| `suspend readPage(format = PageReadFormat.MARKDOWN, selector = null, maxCharacters = 80_000): PageReadResult` | Reads rendered page content for AI agents as Markdown or plain text. Returns URL, title, content, and a truncation flag |
 | `suspend readElement(refid: String, attribute: String? = null): JsonObject` | Reads the current DOM element for a snapshot ref. See the fields below |
 | `AxTreeData.getCleanedAxTree(): AxTreeData` | Filters visible nodes whose boxes intersect the viewport and recomputes counts for the debug overlay |
-| `AxTreeData.toYamlSnapshot(mode, options)` | Serializes a previously captured tree. Use `KBPage.snapshot` for CSS subtree scoping |
+| `AxTreeData.toYamlSnapshot(mode, options)`, `AxTreeData.toTextSnapshot(mode, options)` | Serializes a previously captured tree. Use `KBPage.snapshot` for CSS subtree scoping |
 
 `VIEWPORT` includes nodes whose boxes intersect the viewport and their semantic context. `CLEAN` also includes off-screen nodes. Both modes clean the accessibility tree and emit refs for controls and selected semantic nodes.
 
@@ -226,7 +229,11 @@ Read `currentUrl`, `currentTitle`, `loadingState`, and `progress` through `page.
 | `urls` | `false` | Includes available `href` attributes |
 | `maxCharacters` | `null` | Omits whole nodes when over budget and marks the output with `truncated: true` |
 
+Use `result.text` for agents. It shows one node per line, for example `- button "Submit" [ref=r23] [occludedBy=backend:314]`. Use `result.yaml` to inspect the same projected tree in YAML, or `result.rawTree` for programmatic access.
+
 YAML includes `url`, viewport dimensions, page scroll offsets, and `nodes`. `CLEAN` adds document dimensions. A node can include `role`, `refid`, `text`, AX state fields, `hint`, `occludedBy`, and `children`. YAML state values are strings, such as `checked: "true"`. `occludedBy` reports the blocker at the node's center when sampled. It can refer to a withheld ref or a `backend:<id>` marker. Clicks check the live hit point again.
+
+`readPage()` reads the live main document and uses its current session and client-rendered content. It prefers a main landmark or article. Pass a CSS selector to read the first matching subtree. `PageReadFormat.MARKDOWN` preserves headings, lists, links, and code blocks. Use `PageReadFormat.TEXT` for text without Markdown syntax. Only content already rendered in the DOM is available.
 
 `readElement` returns `tag`, `text`, `value`, `checked`, `disabled`, `attribute`, and `rect`. The value, checked state, and requested attribute can be null. The checked state can be a native Boolean or an ARIA state string. The rectangle has `x`, `y`, `width`, and `height` in CSS viewport pixels.
 
@@ -235,7 +242,7 @@ val result = page.snapshot(
     SnapshotMode.CLEAN,
     SnapshotOptions(interactive = true, selector = "#checkout")
 )
-println(result.yaml)
+println(result.text)
 val ref = result.rawTree.nodes.single { !it.ignored && it.role == "button" && it.text == "Checkout" }.refid
 println(page.readElement(ref))
 val click = page.click(ref)
@@ -466,8 +473,9 @@ enum class SnapshotMode {
 
 ```kotlin
 data class SnapshotResult(
-    val yaml: String,       // KBrowser YAML Snapshot string
-    val rawTree: AxTreeData // Raw data from the same fetch
+    val yaml: String,
+    val rawTree: AxTreeData,
+    val text: String // Raw data from the same fetch
 )
 ```
 

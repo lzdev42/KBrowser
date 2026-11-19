@@ -1,7 +1,7 @@
 # KBrowser AI Tools — Agent 工具层参考
 
 > KBrowser 内置一个传输无关的 AI 工具层（`xyz.kbrowser.toolcall`），把浏览器自动化能力收敛为
-> 7 个面向 LLM agent 的工具。宿主（如 AI 驱动的桌面应用）把它注册进自己的 tool registry 即可。
+> 8 个面向 LLM agent 的工具。宿主（如 AI 驱动的桌面应用）把它注册进自己的 tool registry 即可。
 > demo 里另带一个 MCP stdio transport——**仅用于开发调试**（让外部 AI 助手连上真实浏览器
 > 跑 agent 循环来调试 KBrowser），不是库功能，见文末说明。
 
@@ -9,7 +9,7 @@
 
 ```
 shared/src/jvmMain/xyz/kbrowser/toolcall/          ← KBrowser 库（传输无关）
-  BrowserTools         7 个工具：ToolSpec（名称+描述+JSON Schema）+ call() 分发
+  BrowserTools         8 个工具：ToolSpec（名称+描述+JSON Schema）+ call() 分发
   BrowserToolSession   宿主注入接口：tab 解析/创建/关闭/列举策略
   ToolResult/ToolContent/ToolSpec/ToolTabInfo  数据模型
 
@@ -61,7 +61,7 @@ opencode 配置示例（`~/.config/opencode/opencode.json`）：
 ```
 
 Claude Code: `claude mcp add kbrowser -- /绝对路径/run-mcp-server.sh`。
-启动后可用 7 个 SDK 工具和 Demo 专用的 `browser_eval` 测试工具。
+启动后可用 8 个 SDK 工具和 Demo 专用的 `browser_eval` 测试工具。
 
 ## Agent 循环
 
@@ -100,7 +100,7 @@ browser_tabs(close_others)           → 收尾清理
 
 ### browser_snapshot
 
-页面 → 语义 YAML。输出中的 `refid` 可传给 `browser_act` 或 `browser_get`。导航到新文档后重新获取 refid。
+返回每个节点占一行的语义快照。把 `[ref=...]` 中的值作为 `refid` 传给 `browser_act` 或 `browser_get`。导航到新文档后重新获取 refid。
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
@@ -112,9 +112,9 @@ browser_tabs(close_others)           → 收尾清理
 | `urls` | boolean | 包含链接的 href，默认关闭 |
 | `pageId` | string | 目标 tab |
 
-下面是 MCP 快照的输出示例。SDK 的 `SnapshotResult.yaml` 不带工具层添加的 `pageId`。
+下面是工具的快照示例。SDK 的 `SnapshotResult.text` 省略工具层的 `pageId`。
 
-```yaml
+```text
 pageId: "8721"
 url: "https://shop.example/cart"
 innerWidth: 1280
@@ -122,18 +122,23 @@ innerHeight: 720
 scrollX: 0
 scrollY: 0
 nodes:
-  - role: "region"
-    refid: "r10"
-    text: "结果列表"
-    scrollable: "true"
-    children:
-      - role: "button"
-        refid: "r23"
-        text: "提交"
-        occludedBy: "backend:314"
+- region "结果列表" [ref=r10] [scrollable=true]
+  - button "提交" [ref=r23] [occludedBy=backend:314]
 ```
 
-`occludedBy` 是快照时的中心点遮挡线索，值可以是 ref 或 `backend:<id>`。只有本次快照实际输出的 ref 才适合交给工具。滚动容器通过 `scrollable: "true"` 标记。控件状态以字符串输出，例如 `checked: "true"`。
+`occludedBy` 是取样时的中心点遮挡线索，值可以是 ref 或 `backend:<id>`。使用本次快照实际输出的 ref。滚动容器通过 `[scrollable=true]` 标记，复选框状态例如 `[checked=true]`。
+
+### browser_read
+
+读取当前标签页已经渲染的正文，用于总结和抽取资料。默认返回 Markdown，也可以直接读纯文本。工具优先读主区域或文章，输出包含页面标题和 URL。
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `format` | string | `markdown`（默认）或 `text` |
+| `selector` | string | 可选。只读首个匹配的 CSS 子树 |
+| `pageId` | string | 目标 tab，省略时使用活动 tab |
+
+要根据节点执行点击或输入时，使用 `browser_snapshot` 的 ref。
 
 ### browser_act
 
@@ -220,8 +225,9 @@ Demo transport 提供 `browser_eval` 给回归脚本读取测试页面状态。�
 
 | 工具 | 载荷 |
 |---|---|
-| `browser_navigate`、`browser_navigate_back`、`browser_snapshot` | 一个文本项，包含 `pageId` 和 YAML。接近工具预算时标记 `truncated: true` |
+| `browser_navigate`、`browser_navigate_back`、`browser_snapshot` | 一个文本项，包含 `pageId` 和紧凑快照文本。接近工具预算时标记 `truncated: true` |
 | `browser_act` | 一个动作结果文本项，例如 `ok (scrolled dx=0.0 dy=160.0)`、`ok (unchanged dx=0.0 dy=0.0)`、`sent (no verification available)` 或 `FAILED: click intercepted by div#overlay` |
+| `browser_read` | 一个文本项，包含 `pageId`、URL、标题、正文和可选的 `truncated: true` |
 | `browser_get`、`browser_tabs(action=list)` | 一个包含 JSON 的文本项 |
 | `browser_observe(kind=delta)` | JSON 文本，包含 `url`、`navigated`、`activeDialog`（字符串或 null）、`errors` 和 `requests` |
 | `browser_observe(kind=screenshot)` | 图像项。在 MCP 里含 Base64 `data` 和 `mimeType` |

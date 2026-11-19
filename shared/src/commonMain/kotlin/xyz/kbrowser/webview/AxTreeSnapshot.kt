@@ -18,7 +18,17 @@ data class SnapshotOptions(
     }
 }
 
-data class SnapshotResult(val yaml: String, val rawTree: AxTreeData)
+/** The formatted snapshots and raw accessibility tree from one capture. */
+data class SnapshotResult(
+    /** YAML snapshot for human inspection. */
+    val yaml: String,
+    /** Unfiltered accessibility data for programmatic access. */
+    val rawTree: AxTreeData,
+    /** Compact plain-text snapshot for AI agents. Use its refs for browser actions. */
+    val text: String
+) {
+    constructor(yaml: String, rawTree: AxTreeData) : this(yaml, rawTree, rawTree.toTextSnapshot())
+}
 
 private val controlRoles = setOf(
     "button", "link", "textbox", "checkbox", "radio", "combobox", "listbox", "menuitem",
@@ -33,6 +43,8 @@ private val invisibleNameChars = setOf('\uFEFF', '\u200B', '\u2060')
 
 private fun String.cleanName() = filterNot { it in invisibleNameChars }.replace('\u00A0', ' ')
 private fun quote(text: String) = JsonPrimitive(text).toString()
+private val bareToken = Regex("[a-zA-Z0-9_.:-]+")
+private fun token(text: String) = if (bareToken.matches(text)) text else quote(text)
 private fun AxNode.hasRef() = !refid.startsWith("ax_") && refid.isNotEmpty()
 private fun AxNode.isControl() = role.lowercase() in controlRoles || state.containsKey("interaction")
 
@@ -42,14 +54,27 @@ fun AxTreeData.toYamlSnapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): Strin
     toYamlSnapshot(mode, SnapshotOptions())
 
 fun AxTreeData.toYamlSnapshot(mode: SnapshotMode, options: SnapshotOptions): String =
-    renderSnapshot(mode, options, null)
+    projectSnapshot(mode, options, null)(false)
+
+/** Emits a compact plain-text accessibility snapshot for AI agents. */
+fun AxTreeData.toTextSnapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT, options: SnapshotOptions = SnapshotOptions()): String =
+    projectSnapshot(mode, options, null)(true)
 
 internal fun AxTreeData.renderSnapshot(
     mode: SnapshotMode,
     options: SnapshotOptions,
     scope: Set<Long>?
-): String {
-    if (nodes.isEmpty()) return ""
+): SnapshotResult {
+    val render = projectSnapshot(mode, options, scope)
+    return SnapshotResult(render(false), this, render(true))
+}
+
+private fun AxTreeData.projectSnapshot(
+    mode: SnapshotMode,
+    options: SnapshotOptions,
+    scope: Set<Long>?
+): (Boolean) -> String {
+    if (nodes.isEmpty()) return { "" }
     require(options.selector == null || scope != null) { "Selector scoping requires a page snapshot" }
 
     val index = nodes.associateBy { it.refid }
@@ -119,54 +144,74 @@ internal fun AxTreeData.renderSnapshot(
     }
     count(roots, 0)
 
-    val output = StringBuilder()
-    output.append("url: ").append(quote(url)).append('\n')
-    output.append("innerWidth: ").append(innerWidth).append('\n')
-    output.append("innerHeight: ").append(innerHeight).append('\n')
-    output.append("scrollX: ").append(scrollX).append('\n')
-    output.append("scrollY: ").append(scrollY).append('\n')
-    if (mode == SnapshotMode.CLEAN) {
-        output.append("documentWidth: ").append(documentWidth).append('\n')
-        output.append("documentHeight: ").append(documentHeight).append('\n')
-    }
-    var written = 0
-    var truncated = false
-    fun emit(items: List<SnapshotNode>, depth: Int, header: String) {
-        if (items.isEmpty() || options.depth?.let { depth > it } == true) return
-        var first = true
-        for (item in items) {
-            val node = item.node
-            val indent = "  ".repeat(depth * 2 + 1)
-            val line = buildString {
-                append(indent).append("- role: ").append(quote(node.role.ifEmpty { "generic" })).append('\n')
-                if (node.refid.isNotEmpty()) append(indent).append("  refid: ").append(quote(node.refid)).append('\n')
-                if (node.text.isNotEmpty()) append(indent).append("  text: ").append(quote(node.text)).append('\n')
-                for ((key, value) in node.state) {
-                    append(indent).append("  ").append(key).append(": ").append(quote(value)).append('\n')
-                }
-                if (node.isControl() && (node.text.isBlank() || (labels[node.role to node.text] ?: 0) > 1)) {
-                    val hint = listOfNotNull(node.hint, item.context?.let { "in: $it" }).joinToString("; ")
-                    if (hint.isNotBlank()) append(indent).append("  hint: ").append(quote(hint)).append('\n')
-                }
-                node.occludedBy?.let { append(indent).append("  occludedBy: ").append(quote(it)).append('\n') }
-                if (options.urls) node.attributes["href"]?.let {
-                    append(indent).append("  href: ").append(quote(it)).append('\n')
-                }
-            }
-            val extra = line.length.toLong() + if (first) header.length else 0
-            if (options.maxCharacters?.let { output.length + extra > it } == true) {
-                truncated = true
-                continue
-            }
-            if (first) output.append(header)
-            first = false
-            output.append(line)
-            written++
-            emit(item.children, depth + 1, "$indent  children:\n")
+    fun fields(item: SnapshotNode): List<Pair<String, String>> = buildList {
+        val node = item.node
+        if (node.refid.isNotEmpty()) add("refid" to node.refid)
+        for ((key, value) in node.state) add(key to value)
+        if (node.isControl() && (node.text.isBlank() || (labels[node.role to node.text] ?: 0) > 1)) {
+            val hint = listOfNotNull(node.hint, item.context?.let { "in: $it" }).joinToString("; ")
+            if (hint.isNotBlank()) add("hint" to hint)
         }
+        node.occludedBy?.let { add("occludedBy" to it) }
+        if (options.urls) node.attributes["href"]?.let { add("href" to it) }
     }
-    emit(roots, 0, "nodes:\n")
-    if (written == 0) output.append("nodes: []\n")
-    if (truncated) output.append("truncated: true\n")
-    return output.toString().trimEnd()
+
+    return { text ->
+        val output = StringBuilder()
+        output.append("url: ").append(quote(url)).append('\n')
+        output.append("innerWidth: ").append(innerWidth).append('\n')
+        output.append("innerHeight: ").append(innerHeight).append('\n')
+        output.append("scrollX: ").append(scrollX).append('\n')
+        output.append("scrollY: ").append(scrollY).append('\n')
+        if (mode == SnapshotMode.CLEAN) {
+            output.append("documentWidth: ").append(documentWidth).append('\n')
+            output.append("documentHeight: ").append(documentHeight).append('\n')
+        }
+        var written = 0
+        var truncated = false
+        fun emit(items: List<SnapshotNode>, depth: Int, header: String) {
+            if (options.depth?.let { depth > it } == true) return
+            var first = true
+            for (item in items) {
+                val node = item.node
+                val indent = "  ".repeat(if (text) depth else depth * 2 + 1)
+                val role = node.role.ifEmpty { "generic" }
+                val fields = fields(item)
+                val line = buildString {
+                    if (text) {
+                        append(indent).append("- ").append(token(role))
+                        if (node.text.isNotEmpty()) append(' ').append(quote(node.text))
+                        for ((key, value) in fields) {
+                            append(" [").append(if (key == "refid") "ref" else key)
+                                .append('=').append(token(value)).append(']')
+                        }
+                        append('\n')
+                    } else {
+                        append(indent).append("- role: ").append(quote(role)).append('\n')
+                        fields.firstOrNull { it.first == "refid" }?.let { (_, value) ->
+                            append(indent).append("  refid: ").append(quote(value)).append('\n')
+                        }
+                        if (node.text.isNotEmpty()) append(indent).append("  text: ").append(quote(node.text)).append('\n')
+                        for ((key, value) in fields) {
+                            if (key != "refid") append(indent).append("  ").append(key).append(": ").append(quote(value)).append('\n')
+                        }
+                    }
+                }
+                val extra = line.length.toLong() + if (first) header.length else 0
+                if (options.maxCharacters?.let { output.length + extra > it } == true) {
+                    truncated = true
+                    continue
+                }
+                if (first) output.append(header)
+                first = false
+                output.append(line)
+                written++
+                emit(item.children, depth + 1, if (text) "" else "$indent  children:\n")
+            }
+        }
+        emit(roots, 0, "nodes:\n")
+        if (written == 0) output.append("nodes: []\n")
+        if (truncated) output.append("truncated: true\n")
+        output.toString().trimEnd()
+    }
 }

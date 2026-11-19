@@ -164,6 +164,8 @@ val pdfFromCustomHtml = KBPdf.fromHtml(customHtml, fonts = fonts)
 
 `KBPdf.fromHtml(html, fonts)` 是挂起函数，接收可信的 HTML 文档或片段，返回 PDF 字节。HTML 可以来自 `KBMarkdown.toHtml`，也可以由调用方自己的渲染器生成。打印排版由 HTML 的 CSS 决定，可用 `@page` 指定纸张大小和页边距。PDF 导出需要先初始化 KBrowser 并启用 OSR。
 
+PDF 导出会等待页面加载、字体、图片以及标准 `.mermaid` 容器中的 SVG。由应用异步挂载的内容可传入渲染完成后才出现的 CSS 选择器，例如 `KBPdf.fromHtml(html, waitForSelector = "[data-pdf-ready]")`。传入后以该选择器作为渲染完成信号。页面加载后 30 秒内未就绪会报超时。
+
 `fonts` 可省略。键是 CSS 中使用的字体族名，值是 TTF、OTF 或 WOFF2 等字体文件的字节。上例中的自定义 HTML 在 CSS 里使用 `'Report Mongolian'`。KBrowser 会在打印前加载传入的字体。系统已安装的字体可直接在 CSS 中指定。
 
 `KBPage` 是通过 `KBrowser.newPage()` 创建的桌面 JVM 自动化入口。移动端使用 [KBWebView](#2-kbwebview--ui-组件层) 显示和承载网页。
@@ -207,11 +209,12 @@ val pdfFromCustomHtml = KBPdf.fromHtml(customHtml, fonts = fonts)
 
 | 方法 | 返回与用法 |
 |---|---|
-| `suspend snapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): SnapshotResult` | 返回 `yaml: String` 和 `rawTree: AxTreeData`, 两者来自同一次采集 |
-| `suspend snapshot(mode: SnapshotMode, options: SnapshotOptions): SnapshotResult` | 使用下列可组合选项生成 YAML。选项只影响输出, 原始数据仍是同一次采集的树 |
+| `suspend snapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): SnapshotResult` | 返回 `text: String`、`yaml: String` 和 `rawTree: AxTreeData`，来自同一次采集 |
+| `suspend snapshot(mode: SnapshotMode, options: SnapshotOptions): SnapshotResult` | 使用下列可组合选项生成纯文本和 YAML。原始树来自同一次采集 |
+| `suspend readPage(format = PageReadFormat.MARKDOWN, selector = null, maxCharacters = 80_000): PageReadResult` | 供 AI agent 读取当前页面正文，支持 Markdown 和纯文本，返回 URL、标题、正文和截断标记 |
 | `suspend readElement(refid: String, attribute: String? = null): JsonObject` | 从实时 DOM 读取已给出 ref 的节点。字段见下文 |
 | `AxTreeData.getCleanedAxTree(): AxTreeData` | 为调试叠层过滤矩形与视口相交的可见节点，并重算计数 |
-| `AxTreeData.toYamlSnapshot(mode, options)` | 在已有原始树上序列化。CSS 子树需要调用 `KBPage.snapshot` |
+| `AxTreeData.toYamlSnapshot(mode, options)`、`AxTreeData.toTextSnapshot(mode, options)` | 在已有原始树上序列化。CSS 子树需要调用 `KBPage.snapshot` |
 
 `VIEWPORT` 保留与视口相交的节点及语义上下文。`CLEAN` 允许视口外的节点。两个模式都执行语义整理，并只给可操作节点和部分语义节点输出 ref。
 
@@ -224,7 +227,11 @@ val pdfFromCustomHtml = KBPdf.fromHtml(customHtml, fonts = fonts)
 | `urls` | `false` | 输出可用的 `href` |
 | `maxCharacters` | `null` | 预算不足时省略完整节点，并加 `truncated: true` |
 
+给 agent 使用 `result.text`，每个节点占一行，例如 `- button "提交" [ref=r23] [occludedBy=backend:314]`。人工检查可读 `result.yaml`，代码需要结构化节点时读 `result.rawTree`。
+
 YAML 顶层包含 `url`、`innerWidth`、`innerHeight`、`scrollX`、`scrollY` 和 `nodes`。`CLEAN` 还包含文档宽高。节点可以包含 `role`、`refid`、`text`、AX 状态字段、`hint`、`occludedBy` 和 `children`。YAML 里的状态值以字符串输出，例如 `checked: "true"`。`occludedBy` 描述取样时中心点的遮挡，引用可能是未输出的 ref 或 `backend:<id>`。点击前会再次做实时命中检查。
+
+`readPage()` 读取主文档当前 DOM，保留当前会话中的内容和客户端已渲染的更新。默认优先读取主区域或文章，也可传入 CSS 选择器读取首个匹配的子树。`PageReadFormat.MARKDOWN` 保留标题、列表、链接和代码块，`PageReadFormat.TEXT` 输出纯文本。读取范围取决于当前已经渲染到 DOM 的内容。
 
 `readElement` 返回 `tag`、`text`、`value`、`checked`、`disabled`、`attribute` 和 `rect`。`value`、`checked` 和 `attribute` 可以为 `null`。`checked` 也可以是原生布尔值或 ARIA 状态字符串。`rect` 是 CSS 视口坐标的 `x`、`y`、`width` 和 `height`。
 
@@ -233,7 +240,7 @@ val result = page.snapshot(
     SnapshotMode.CLEAN,
     SnapshotOptions(interactive = true, selector = "#checkout")
 )
-println(result.yaml)
+println(result.text)
 val ref = result.rawTree.nodes.single { !it.ignored && it.role == "button" && it.text == "结算" }.refid
 println(page.readElement(ref))
 val click = page.click(ref)
@@ -465,8 +472,9 @@ enum class SnapshotMode {
 
 ```kotlin
 data class SnapshotResult(
-    val yaml: String,       // KBrowser YAML Snapshot 字符串
-    val rawTree: AxTreeData // 同一次 fetch 的完整原始数据
+    val yaml: String,
+    val rawTree: AxTreeData,
+    val text: String
 )
 ```
 
