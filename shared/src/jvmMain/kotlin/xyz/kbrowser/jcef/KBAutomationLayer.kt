@@ -36,7 +36,11 @@ import kotlin.math.roundToInt
 private enum class AutomationAction { STOP, TAKEOVER }
 
 internal class KBAutomationLayer(private val browser: KBCefOsrComponent) : JLayeredPane() {
-    private class Lock(val onStop: (suspend () -> Unit)?, val onTakeover: (suspend () -> Unit)?)
+    private class Lock(
+        val onStop: (suspend () -> Unit)?,
+        val onTakeover: (suspend () -> Unit)?,
+        val onReleased: () -> Unit
+    )
 
     @Volatile private var lock: Lock? = null
     val isLocked: Boolean get() = lock != null
@@ -65,12 +69,13 @@ internal class KBAutomationLayer(private val browser: KBCefOsrComponent) : JLaye
         locked: Boolean,
         onStop: (suspend () -> Unit)? = null,
         onTakeover: (suspend () -> Unit)? = null,
-        text: AutomationOverlayText = AutomationOverlayText()
+        text: AutomationOverlayText = AutomationOverlayText(),
+        onReleased: () -> Unit = {}
     ) {
         pendingAction?.cancel()
         pendingAction = null
         val wasLocked = isLocked
-        lock = if (locked) Lock(onStop, onTakeover) else null
+        lock = if (locked) Lock(onStop, onTakeover, onReleased) else null
         browser.userInteractionLocked = locked
         cover.setLocked(locked, stopAvailable = onStop != null, text = text)
         if (locked && !wasLocked) {
@@ -102,6 +107,7 @@ internal class KBAutomationLayer(private val browser: KBCefOsrComponent) : JLaye
                 if (lock === current) {
                     pendingAction = null
                     setLocked(false)
+                    current.onReleased()
                     browser.requestFocusInWindow()
                 }
             } catch (error: CancellationException) {

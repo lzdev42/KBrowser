@@ -10,7 +10,7 @@ plugins {
 }
 
 group = "io.github.lzdev42"
-val releaseVersion: String = project.findProperty("RELEASE_VERSION") as? String ?: "0.2.0"
+val releaseVersion: String = project.findProperty("RELEASE_VERSION") as? String ?: "0.2.1"
 version = releaseVersion
 
 mavenPublishing {
@@ -91,6 +91,10 @@ kotlin {
     }
 
     sourceSets {
+        jvmMain.dependencies {
+            implementation(libs.commonmark.core)
+            implementation(libs.commonmark.tables)
+        }
         androidMain.dependencies {
             implementation(libs.compose.uiToolingPreview)
             implementation(libs.androidx.webkit)

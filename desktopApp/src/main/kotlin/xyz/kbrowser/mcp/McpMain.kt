@@ -107,6 +107,7 @@ private class DemoTabSession(private val appScope: CoroutineScope) : BrowserTool
     }
 
     private fun register(page: KBPage): KBPage {
+        page.setInteractionLocked(true)
         tabs[page.uuid] = page
         lastActiveAt[page.uuid] = System.currentTimeMillis()
         activeId = page.uuid

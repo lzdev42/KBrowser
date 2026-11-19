@@ -40,6 +40,8 @@ import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.SwingUtilities
@@ -81,6 +83,13 @@ class JvmWebView internal constructor(
     private val viewportHeight: Int? = null
 ) : KBWebView {
     private val isDestroyed = AtomicBoolean(false)
+    private val automationLock = Any()
+    @get:JvmSynthetic
+    @Volatile internal var isAutomationActive = false
+        private set
+    @Volatile private var alertPolicyReady = CompletableFuture.completedFuture(Unit)
+    private var alertScriptId: String? = null
+    private val alertRestoreKey = "kbrowser.alert.${UUID.randomUUID()}"
 
 
     private val nativeReady = AtomicBoolean(false)
@@ -129,7 +138,9 @@ class JvmWebView internal constructor(
             browser.setBrowserBackgroundColor(awtColor)
         }
 
-    private val cefDebug by lazy { KBDebugJvm(cefBrowser, browser.myCefClient, ::showPointerFeedback) }
+    private val cefDebug by lazy {
+        KBDebugJvm(cefBrowser, browser.myCefClient, ::showPointerFeedback, { isAutomationActive }, ::awaitAlertPolicy)
+    }
     override val debug: KBDebug get() = cefDebug
 
     private var webViewClient: KBWebViewClient? = null
@@ -456,7 +467,7 @@ class JvmWebView internal constructor(
         }
 
         if (pendingNav.compareAndSet(nav, null)) {
-            SwingUtilities.invokeLater {
+            afterAlertPolicy {
                 if (!isDestroyed.get()) nav.run()
             }
         }
@@ -554,18 +565,117 @@ class JvmWebView internal constructor(
         onStop: (suspend () -> Unit)? = null,
         onTakeover: (suspend () -> Unit)? = null
     ) {
+        updateAutomationState(locked)
         val layer = browser.automationLayer ?: return
         val applyLock = Runnable {
-            if (!isDestroyed.get()) layer.setLocked(locked, onStop, onTakeover, text)
+            if (!isDestroyed.get() && isAutomationActive == locked) {
+                layer.setLocked(locked, onStop, onTakeover, text) { updateAutomationState(false) }
+            }
         }
         if (SwingUtilities.isEventDispatchThread()) applyLock.run()
         else SwingUtilities.invokeLater(applyLock)
     }
 
-    override fun reload() {
-        if (!isDestroyed.get()) {
-            cefBrowser.reload()
+    private fun updateAutomationState(active: Boolean) {
+        synchronized(automationLock) {
+            if (isDestroyed.get() || isAutomationActive == active) return
+            isAutomationActive = active
+            // Local CEF can suppress the alert in its native dialog handler.
+            if (!CefApp.isRemoteEnabled()) return
+            val previous = alertPolicyReady
+            val update = CompletableFuture<Unit>()
+            alertPolicyReady = update
+            runWhenReady {
+                previous.handle { _, _ -> Unit }.thenComposeAsync { applyAlertPolicy(active) }
+                    .whenComplete { _, error ->
+                        if (error == null) update.complete(Unit) else update.completeExceptionally(error)
+                    }
+            }
         }
+    }
+
+    private fun applyAlertPolicy(active: Boolean): CompletableFuture<Unit> {
+        if (isDestroyed.get()) return CompletableFuture.completedFuture(Unit)
+        val client = cefBrowser.devToolsClient ?: error("DevTools client is unavailable")
+        fun command(method: String, params: JsonObject): CompletableFuture<JsonObject> =
+            client.executeDevToolsMethod(method, params.toString()).orTimeout(5, TimeUnit.SECONDS).thenApply { result ->
+                Json.parseToJsonElement(result).jsonObject.also { check("error" !in it) { "$method: $result" } }
+            }
+        fun install(source: String) = command("Page.addScriptToEvaluateOnNewDocument", JsonObject(mapOf(
+            "source" to JsonPrimitive(source), "runImmediately" to JsonPrimitive(true)
+        ))).thenApply { it.getValue("identifier").jsonPrimitive.content }
+        fun remove(id: String) = command("Page.removeScriptToEvaluateOnNewDocument", JsonObject(mapOf(
+            "identifier" to JsonPrimitive(id)
+        )))
+        val key = JsonPrimitive(alertRestoreKey)
+        if (active) {
+            if (alertScriptId != null) return CompletableFuture.completedFuture(Unit)
+            return install("""
+                (() => {
+                    const key = Symbol.for($key);
+                    if (globalThis[key]) return;
+                    const original = Object.getOwnPropertyDescriptor(globalThis, 'alert');
+                    const nativeAlert = globalThis.alert;
+                    const wrapper = function alert(...args) {
+                        if (!globalThis[key]) return Reflect.apply(nativeAlert, globalThis, args);
+                    };
+                    Object.defineProperty(globalThis, key, { value: { original, wrapper }, configurable: true });
+                    globalThis.alert = wrapper;
+                })();
+            """.trimIndent()).thenApply { alertScriptId = it }
+        }
+        val id = alertScriptId ?: return CompletableFuture.completedFuture(Unit)
+        return remove(id).thenCompose {
+            alertScriptId = null
+            install("""
+                (() => {
+                    const key = Symbol.for($key);
+                    const state = globalThis[key];
+                    if (!state) return;
+                    if (globalThis.alert === state.wrapper) {
+                        if (state.original) Object.defineProperty(globalThis, 'alert', state.original);
+                        else delete globalThis.alert;
+                    }
+                    delete globalThis[key];
+                })();
+            """.trimIndent()).thenCompose(::remove).thenApply { Unit }
+        }
+    }
+
+    private suspend fun awaitAlertPolicy() {
+        while (true) {
+            val update = alertPolicyReady
+            if (!update.isDone || update.isCompletedExceptionally) {
+                suspendCancellableCoroutine { continuation ->
+                    update.whenComplete { _, error ->
+                        if (error == null) continuation.resume(Unit)
+                        else continuation.resumeWith(Result.failure(error))
+                    }
+                }
+            }
+            if (update === alertPolicyReady) return
+        }
+    }
+
+    private fun afterAlertPolicy(action: Runnable) {
+        val update = alertPolicyReady
+        update.whenComplete { _, error ->
+            SwingUtilities.invokeLater {
+                if (isDestroyed.get()) return@invokeLater
+                if (update !== alertPolicyReady) {
+                    afterAlertPolicy(action)
+                    return@invokeLater
+                }
+                if (error != null) System.err.println("KBrowser could not apply the automation alert policy: ${error.message}")
+                action.run()
+            }
+        }
+    }
+
+    override fun reload() {
+        if (isDestroyed.get()) return
+        if (alertPolicyReady.isDone) cefBrowser.reload()
+        else afterAlertPolicy { cefBrowser.reload() }
     }
 
     override fun stopLoading() {
@@ -589,6 +699,11 @@ class JvmWebView internal constructor(
     override fun evaluateJavascript(script: String, callback: ((String) -> Unit)?) {
         if (isDestroyed.get()) return
         runWhenReady {
+            val update = alertPolicyReady
+            if (!update.isDone) {
+                afterAlertPolicy { evaluateJavascript(script, callback) }
+                return@runWhenReady
+            }
             if (isDestroyed.get()) return@runWhenReady
             if (callback == null) {
                 cefBrowser.executeJavaScript(script, "", 0)
@@ -1362,6 +1477,10 @@ class JvmWebView internal constructor(
 
     override fun destroy() {
         if (isDestroyed.compareAndSet(false, true)) {
+            synchronized(automationLock) {
+                isAutomationActive = false
+                alertPolicyReady.cancel(false)
+            }
             browser.automationLayer?.let { layer -> SwingUtilities.invokeLater { layer.setLocked(false) } }
             debug.disable()
             jsCallbacks.values.forEach { it.dispose() }
@@ -1554,6 +1673,10 @@ class JvmWebView internal constructor(
                 callback: CefJSDialogCallback,
                 suppressMessage: BoolRef
             ): Boolean {
+                if (isAutomationActive && dialogType == CefJSDialogHandler.JSDialogType.JSDIALOGTYPE_ALERT) {
+                    callback.Continue(true, "")
+                    return true
+                }
                 if (cefDebug.isEnabled) {
                     val type = when (dialogType) {
                         CefJSDialogHandler.JSDialogType.JSDIALOGTYPE_CONFIRM -> DialogType.CONFIRM
@@ -1652,6 +1775,10 @@ class JvmWebView internal constructor(
             val defaultPrompt = params["defaultPrompt"]?.jsonPrimitive?.content
             val url = params["url"]?.jsonPrimitive?.content ?: ""
 
+            if (type == "alert" && isAutomationActive) {
+                handleCdpDialogAccept(devTools, true)
+                return
+            }
             if (cefDebug.isEnabled) return
             val client = webChromeClient
             if (client == null) {
@@ -2118,3 +2245,7 @@ fun KBPage.setInteractionLocked(
 ) {
     (webView as? JvmWebView)?.setInteractionLocked(locked, text, onStop, onTakeover)
 }
+
+/** Whether desktop automation owns this page's interaction. */
+val KBPage.isAutomationActive: Boolean
+    get() = (webView as? JvmWebView)?.isAutomationActive == true

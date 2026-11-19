@@ -13,5 +13,7 @@
 ## Integration notes
 
 - Configure JBR with JCEF and set the JVM arguments on the application process. Use `KBrowser.initializeConfig(...)` then `initializeKBrowser()` before creating a page.
-- Browser automation uses `KBrowser.newPage()` and `KBPage`. Call `page.debug.enable()` for diagnostics or native dialog handling. The `kbrowser.jcef.remote` JVM property changes the OSR engine process model.
+- Browser automation uses `KBrowser.newPage()` and `KBPage`. Call `page.debug.enable()` for diagnostics or native dialog handling. OSR defaults to Remote CEF on all desktop platforms. Set `-Dkbrowser.jcef.remote=false` to use Local CEF with OSR.
 - Mount `page.webView` in `KBWebView` with OSR for the automation overlay. Supply `AutomationOverlayText`, `onStop`, and `onTakeover` from the host.
+- On desktop, call `page.setInteractionLocked(true)` before the agent task and release it when the task ends. `page.isAutomationActive` reports the state. Native JavaScript `alert()` is suppressed while active.
+- On desktop, use `KBMarkdown.toHtml(markdown, css)` for a standard Markdown-to-HTML string and `KBPdf.fromHtml(html, fonts)` to print HTML from any renderer. Chain the two for standard Markdown-to-PDF. Optional fonts map CSS family names to font file bytes. PDF requires KBrowser initialized with OSR enabled. See [Markdown and PDF export](KBrowser_API_Reference.md#markdown-and-pdf-export-on-desktop).

@@ -42,11 +42,13 @@ suspend fun openAutomationPage(url: String): KBPage {
 }
 ```
 
-Use `page.snapshot()`, `page.click(refid)`, `page.scroll(refid, dx, dy)`, and `page.screenshot()`. Enable `page.debug` before actions when you need diagnostics or to handle native JavaScript dialogs through `inspect()` and `respondDialog()`. Desktop CDP uses JCEF in process. No HTTP debug listener or Demo MCP server is required.
+Use `page.snapshot()`, `page.click(refid)`, `page.scroll(refid, dx, dy)`, and `page.screenshot()`. Enable `page.debug` before actions when you need diagnostics or to handle native JavaScript dialogs through `inspect()` and `respondDialog()`. Desktop automation uses JCEF's CDP client without an HTTP debug listener or the Demo MCP server.
 
 ## JCEF remote mode
 
-`useOsr` selects off-screen rendering. `-Dkbrowser.jcef.remote=true` selects out-of-process JCEF **when OSR is enabled**. It is an engine startup setting, not an automation switch or a remote-control server. With OSR, macOS defaults to local JCEF and Windows and Linux default to remote JCEF. Set `-Dkbrowser.jcef.remote=false` on the application JVM to explicitly select local JCEF. Keep the macOS default if your automation needs to respond to native `alert`, `confirm`, or `prompt`.
+`useOsr` selects off-screen rendering. With OSR enabled, macOS, Windows, and Linux default to Remote CEF, which runs the CEF browser process outside the application JVM. Set `-Dkbrowser.jcef.remote=false` on the application JVM to use Local CEF with OSR. Windowed rendering (`useOsr = false`) uses Local CEF.
+
+In the macOS regression with JBR 25.0.4.1, Remote OSR detected native JavaScript `confirm` dialogs, but the SDK could not respond through `page.debug.respondDialog()`. See the automation state below for how `alert()` is handled during an agent task.
 
 ## Mount the automation overlay
 
@@ -65,5 +67,7 @@ page.setInteractionLocked(
 ```
 
 The callbacks may suspend. The browser stays locked until the selected callback succeeds. A failure keeps the overlay visible and offers a retry. Use `page.setInteractionLocked(false)` to release the lock programmatically.
+
+Set the lock before the first browser action of the task. On desktop, `page.isAutomationActive` reports the page's current automation state. While active, native JavaScript `alert()` calls are suppressed and page scripts continue. This also applies to background pages and windowed rendering. Releasing the lock restores the page's previous `alert()` behavior. The overlay is available on mounted OSR pages.
 
 [API reference](KBrowser_API_Reference.md) · [中文 API](KBrowser_API_Reference_zh.md) · [Host agent tools](AI_Tools.md)

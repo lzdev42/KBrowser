@@ -112,6 +112,8 @@ KBrowser provides two Web-to-Native communication mechanisms:
 
 On desktop OSR, import `xyz.kbrowser.webview.setInteractionLocked` and call `page.setInteractionLocked(true, onStop = { … }, onTakeover = { … })`. Stop Task invokes `onStop` and Take Over invokes `onTakeover`. Each callback can suspend. Successful completion releases the input lock, and failure keeps it locked and offers a retry. Stop Task is disabled when no stop callback is provided. Pass `text = AutomationOverlayText(...)` to supply the status, button, pending, failure, and disabled-tooltip text from the host’s localization resources.
 
+On desktop, `page.isAutomationActive` reflects the interaction lock. Native JavaScript `alert()` is suppressed while automation is active, including on background OSR pages and in windowed mode.
+
 ### Composable Usage Example
 
 ```kotlin
@@ -143,7 +145,28 @@ fun BrowserScreen() {
 
 ## 3. KBPage — Automation Layer
 
-**Desktop remote control and automation** use the public `KBPage` API. Configure the [application JVM flags](Desktop_Automation.md#configure-the-application-jvm) and initialize KBrowser before creating a page. Use `page.debug.enable()` for diagnostics and native JavaScript dialogs. `-Dkbrowser.jcef.remote=true` selects only the OSR process mode. To show Stop Task and Take Over, mount an OSR page and call `setInteractionLocked`.
+**Desktop remote control and automation** use the public `KBPage` API. Configure the [application JVM flags](Desktop_Automation.md#configure-the-application-jvm) and initialize KBrowser before creating a page. Use `page.debug.enable()` for diagnostics and native JavaScript dialogs. OSR defaults to Remote CEF. Set `-Dkbrowser.jcef.remote=false` to use Local CEF with OSR. To show Stop Task and Take Over, mount an OSR page and call `setInteractionLocked`.
+
+### Markdown and PDF export on desktop
+
+```kotlin
+import java.nio.file.Files
+import java.nio.file.Path
+import xyz.kbrowser.webview.KBMarkdown
+import xyz.kbrowser.webview.KBPdf
+
+val html = KBMarkdown.toHtml(markdown)
+Files.write(Path.of("report.pdf"), KBPdf.fromHtml(html))
+
+val fonts = mapOf("Report Mongolian" to Files.readAllBytes(Path.of("Mongolian.ttf")))
+val pdfFromCustomHtml = KBPdf.fromHtml(customHtml, fonts = fonts)
+```
+
+`KBMarkdown.toHtml(markdown, css)` returns a complete HTML document as a string. It supports CommonMark and GitHub-style tables, escapes embedded HTML, and optionally appends caller-provided CSS to its stylesheet. It needs no browser initialization.
+
+`KBPdf.fromHtml(html, fonts)` is a suspend function that prints a trusted HTML document or fragment to PDF bytes. The HTML can come from `KBMarkdown.toHtml` or the caller's own renderer. Control print layout with the HTML stylesheet, including `@page` for paper size and margins. PDF export requires initialized KBrowser with OSR enabled.
+
+`fonts` is optional. Its keys are the family names used by CSS and its values are font file bytes, such as TTF, OTF, or WOFF2. The custom HTML in this example references `'Report Mongolian'` in its styles. KBrowser loads the supplied fonts before printing. Installed fonts can be used from CSS without passing bytes.
 
 `KBPage` is the coroutine-based desktop JVM automation API. Create it with `KBrowser.newPage()`. Use [KBWebView](#2-kbwebview--ui-component-layer) to host web content on mobile.
 
@@ -366,7 +389,7 @@ when (val result = page.click(ref)) {
 }
 ```
 
-A scroll result can report `scrolled dx=0.0 dy=160.0`. At a boundary or on an element that cannot scroll, it reports `unchanged dx=0.0 dy=0.0`. Enable native dialog capture with `page.debug.enable()`, read `page.debug.inspect().activeDialog`, then respond. macOS desktop defaults to local off-screen JCEF. Opting into remote JCEF limits native dialog responses on macOS.
+A scroll result can report `scrolled dx=0.0 dy=160.0`. At a boundary or on an element that cannot scroll, it reports `unchanged dx=0.0 dy=0.0`. Enable native dialog capture with `page.debug.enable()`, read `page.debug.inspect().activeDialog`, then call `page.debug.respondDialog(...)`. See the [macOS dialog test results](Desktop_Automation.md#jcef-remote-mode) for JBR 25.0.4.1.
 
 ---
 

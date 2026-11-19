@@ -27,7 +27,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class KBDebugJvm(
     private val cefBrowser: CefBrowser,
     private val cefClient: KBCefClient,
-    private val pointerFeedback: (String) -> Unit
+    private val pointerFeedback: (String) -> Unit,
+    private val isAutomationActive: () -> Boolean,
+    private val awaitAlertPolicy: suspend () -> Unit
 ) : KBDebug, CdpTransport, DialogAwarePointer {
 
     private val enabledFlag = AtomicBoolean(false)
@@ -194,9 +196,8 @@ internal class KBDebugJvm(
             withTimeoutOrNull(1_000) { nativeResponse.first { it != null } }
         } else null
         if (native == null && hasNativeDialogHandler && usesRemoteMacDialogs) {
-            // The Mac remote server presents an AppKit alert but this JBR does
-            // not forward a CefJSDialogCallback. Page.handleJavaScriptDialog
-            // crashes the server while AppKit dismisses that alert.
+            // A CDP dialog event can arrive without a CefJSDialogCallback in
+            // macOS Remote CEF. A response to the native dialog needs its callback.
             error("Automatic response is unavailable for a native dialog in macOS remote JCEF")
         }
         return try {
@@ -299,6 +300,7 @@ internal class KBDebugJvm(
 
     @JvmSynthetic
     override suspend fun executeCdp(method: String, params: String): String? {
+        awaitAlertPolicy()
         val dt = devTools?.takeUnless { it.isClosed } ?: cefBrowser.devToolsClient ?: return null
         if (dt.isClosed) return null
         return withContext(Dispatchers.IO) {
@@ -311,6 +313,7 @@ internal class KBDebugJvm(
     }
 
     override suspend fun dispatchPointer(params: String, releaseAfterDialog: String?): Boolean = coroutineScope {
+        awaitAlertPolicy()
         val dt = devTools?.takeUnless { it.isClosed } ?: cefBrowser.devToolsClient
             ?: error("DevTools client is unavailable")
         check(pendingDialog == null) { "Respond to the active JavaScript dialog before sending pointer input" }
@@ -498,6 +501,7 @@ internal class KBDebugJvm(
     private fun handleDialogOpening(paramsJson: String) {
         val p = Json.parseToJsonElement(paramsJson).jsonObject
         val type = p["type"]?.jsonPrimitive?.content ?: "alert"
+        if (type == "alert" && isAutomationActive()) return
         val dialogType = when (type) {
             "confirm" -> DialogType.CONFIRM
             "prompt" -> DialogType.PROMPT

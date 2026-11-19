@@ -34,7 +34,7 @@
 
 ```toml
 [versions]
-kbrowser = "0.2.0"
+kbrowser = "0.2.1"
 
 [libraries]
 kbrowser = { module = "io.github.lzdev42:kbrowser", version.ref = "kbrowser" }
@@ -79,7 +79,7 @@ org.gradle.java.home=/Users/yourname/Library/Java/JavaVirtualMachines/jbrsdk_jce
 >
 > **验证**：`ps -o comm= -p $(jps | grep GradleDaemon | awk '{print $1}')` 显示 JBR 路径即生效。
 
-**启用桌面自动化**：用上面的 JVM 参数启动应用，调用 `KBrowser.initializeConfig(..., useOsr = true)` 和 `initializeKBrowser()`，再使用 `KBrowser.newPage()` 和 `KBPage`。需要诊断或处理原生 JS 对话框时，先调用 `page.debug.enable()`。 `-Dkbrowser.jcef.remote=true` 只选择 OSR 的进程模式，SDK 自动化走进程内 JCEF，不需要远程调试端口。完整步骤见 [桌面自动化设置](docs/Desktop_Automation.md)。
+**启用桌面自动化**：用上面的 JVM 参数启动应用，调用 `KBrowser.initializeConfig(..., useOsr = true)` 和 `initializeKBrowser()`，再使用 `KBrowser.newPage()` 和 `KBPage`。需要诊断或处理原生 JS 对话框时，先调用 `page.debug.enable()`。OSR 默认使用 Remote CEF，可用 `-Dkbrowser.jcef.remote=false` 切换为本地 OSR。SDK 自动化通过 JCEF 提供的 CDP 客户端工作，无需开启远程调试端口。完整步骤见 [桌面自动化设置](docs/Desktop_Automation.md)。
 
 ### 3. 初始化引擎（OSR 用法）
 
@@ -251,7 +251,7 @@ fun main() = ComposeViewport {
 
 ## 后台自动化 Page（JVM Desktop）
 
-桌面 JCEF 默认使用 OSR。macOS 使用本地离屏 JCEF 以支持原生 JavaScript 弹窗应答，其他桌面平台默认使用远程 OSR。挂载显示和离屏页面共用同一个创建 API。
+macOS、Windows 和 Linux 的桌面 JCEF 默认使用 Remote CEF 和 OSR。挂载显示和离屏页面共用同一个创建 API。
 
 - **不传 viewport**：page 挂载到 `KBWebView` Composable 显示，尺寸由 Compose `modifier` 决定。
 - **传 viewport**（如 1280×720）：page 不挂任何 UI，固定尺寸离屏渲染，用于后台自动化。

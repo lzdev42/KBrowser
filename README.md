@@ -34,7 +34,7 @@ In `gradle/libs.versions.toml`:
 
 ```toml
 [versions]
-kbrowser = "0.2.0"
+kbrowser = "0.2.1"
 
 [libraries]
 kbrowser = { module = "io.github.lzdev42:kbrowser", version.ref = "kbrowser" }
@@ -79,7 +79,7 @@ org.gradle.java.home=/Users/yourname/Library/Java/JavaVirtualMachines/jbrsdk_jce
 >
 > **Verify**: `ps -o comm= -p $(jps | grep GradleDaemon | awk '{print $1}')` shows the JBR path when configured correctly.
 
-**Enable desktop automation** by putting the flags above on the application JVM and initializing KBrowser before using `KBrowser.newPage()` and `KBPage`. Call `page.debug.enable()` for diagnostics and native JavaScript dialogs. The optional `-Dkbrowser.jcef.remote=true` JVM property selects the OSR process mode. SDK automation uses in-process CDP. See [Desktop automation setup](docs/Desktop_Automation.md).
+**Enable desktop automation** by putting the flags above on the application JVM and initializing KBrowser before using `KBrowser.newPage()` and `KBPage`. Call `page.debug.enable()` for diagnostics and native JavaScript dialogs. OSR uses Remote CEF by default. Set `-Dkbrowser.jcef.remote=false` to use Local CEF with OSR. SDK automation uses JCEF's CDP client. See [Desktop automation setup](docs/Desktop_Automation.md).
 
 ### 3. Initialize the engine (OSR usage)
 
@@ -251,7 +251,7 @@ The mode is fixed at startup via `KBrowser.initializeConfig(useOsr = ...)` and *
 
 ## Background Automation Pages (JVM Desktop)
 
-Desktop JCEF defaults to off-screen rendering. macOS uses local JCEF so browser automation can respond to native JavaScript dialogs. Other desktop platforms use remote OSR by default. The same page-creation API supports mounted and off-screen pages.
+Desktop JCEF defaults to off-screen rendering with Remote CEF on macOS, Windows, and Linux. The same page-creation API supports mounted and off-screen pages.
 
 - **Without viewport args**: the page mounts in the `KBWebView` Composable; size is determined by the Compose `modifier`.
 - **With viewport args** (e.g. 1280×720): the page is not attached to any UI and renders off-screen at a fixed size, for background automation.

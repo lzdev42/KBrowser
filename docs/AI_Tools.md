@@ -157,7 +157,7 @@ nodes:
 | `reload` | — | 重新加载当前页（之后需重新 snapshot） |
 | `wait` | `ms` | 纯等待（≤10s），能用 `wait_for` 时优先 `wait_for` |
 
-原生 JavaScript 对话框会暂停当前鼠标操作，并通过 `browser_observe` 暴露给 agent。macOS 桌面默认使用本地离屏 JCEF，通过 CEF 回调应答 `alert`、`confirm` 和 `prompt`。显式启用 `-Dkbrowser.jcef.remote=true` 会切回远程渲染，该模式下 macOS 的原生弹窗不能自动应答。
+桌面宿主在任务开始时调用 `page.setInteractionLocked(true)`，结束时解锁。自动化期间，网页的原生 `alert()` 会被抑制，脚本继续执行。其他原生 JavaScript 对话框通过 `browser_observe` 暴露给 agent，可用 `browser_act` 的 `dialog` 动作应答。
 
 ### browser_get
 

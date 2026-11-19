@@ -7,7 +7,8 @@
   "rules": [
     "For desktop automation, start with Desktop_Automation.md. Use JetBrains Runtime with JCEF and put the required JVM arguments on the application JVM.",
     "Initialize KBrowser before creating a KBPage. Use KBrowser.newPage and KBPage for browser actions, and use page.debug.enable for diagnostics and native JavaScript dialog handling.",
-    "The kbrowser.jcef.remote property changes the JCEF OSR process mode. SDK automation is in-process and does not require a remote debugging port or the Demo MCP server.",
+    "OSR defaults to Remote CEF on all desktop platforms. Set -Dkbrowser.jcef.remote=false to use Local CEF with OSR. SDK automation uses the JCEF CDP client and requires neither a remote debugging port nor the Demo MCP server.",
+    "For a desktop agent task, call page.setInteractionLocked(true) before the first action. Read page.isAutomationActive and release the lock when the task ends. Native JavaScript alert() is suppressed while automation is active.",
     "For the automation overlay, mount page.webView in KBWebView with OSR. Supply AutomationOverlayText from the host and use independent onStop and onTakeover callbacks."
   ]
 }

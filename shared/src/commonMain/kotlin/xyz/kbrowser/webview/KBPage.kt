@@ -617,10 +617,10 @@ class KBPage(val webView: KBWebView) {
     }
 
     /**
-     * Locks/unlocks user interaction.
-     * In desktop OSR, locking shows the automation overlay and blocks user input in
-     * the browser. CDP automation can continue. The user can unlock with the takeover
-     * button. Desktop hosts can use the callback overload to pause their automation.
+     * Starts or ends desktop automation ownership for this page. While active, the
+     * page suppresses native JavaScript `alert()` calls. Desktop OSR also shows the
+     * automation overlay and blocks user input. Use the desktop callback overload
+     * to stop or pause automation before handing control back.
      */
     fun setInteractionLocked(locked: Boolean) {
         setInteractionLockedNative(webView, locked)

@@ -60,10 +60,7 @@ internal class KBCefApp private constructor(config: JCefAppConfig, storageDir: S
         val useOsr = xyz.kbrowser.webview.KBrowser.useOsrMode
 
         try {
-            val mac = System.getProperty("os.name").startsWith("Mac", ignoreCase = true)
-            // macOS remote CEF falls back to AppKit alerts and cannot dismiss
-            // them safely through CDP. Local OSR supplies CefJSDialogCallback.
-            val remote = useOsr && (System.getProperty("kbrowser.jcef.remote")?.toBooleanStrict() ?: !mac)
+            val remote = useOsr && (System.getProperty("kbrowser.jcef.remote")?.toBooleanStrict() ?: true)
             CefApp.setIsRemoteEnabled(remote)
             println("[KBCefApp] Set CefApp.setIsRemoteEnabled to: $remote")
         } catch (e: Throwable) {

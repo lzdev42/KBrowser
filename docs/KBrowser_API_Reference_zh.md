@@ -110,6 +110,8 @@ fun main() {
 
 桌面 OSR 中，导入 `xyz.kbrowser.webview.setInteractionLocked` 后可调用 `page.setInteractionLocked(true, onStop = { … }, onTakeover = { … })`。「停止任务」只触发 `onStop`，「接管控制」只触发 `onTakeover`。回调可挂起，成功返回后解锁，失败则保持锁定并可重试。未提供停止回调时，「停止任务」禁用。非 OSR 和移动端没有这个覆盖层。 传入 `text = AutomationOverlayText(...)` 可以自定义状态、按钮、处理中、失败和禁用提示文案。调用方提供翻译，可直接传入自己的资源字符串。
 
+桌面端通过 `page.isAutomationActive` 读取自动化状态。锁定期间抑制原生 JavaScript `alert()`，后台 OSR 和非 OSR 页面也适用。
+
 ### Composable 用法示例
 
 ```kotlin
@@ -141,7 +143,28 @@ fun BrowserScreen() {
 
 ## 3. KBPage — 自动化控制层
 
-**启用遥控或桌面自动化**：先给应用 JVM 配置带 JCEF 的 JBR 和 [JVM 参数](Desktop_Automation.md#configure-the-application-jvm)，再初始化引擎并创建 `KBPage`。普通操作直接用 `KBPage`。需要诊断或原生对话框时先调用 `page.debug.enable()`。`-Dkbrowser.jcef.remote=true` 只选择 OSR 的进程模式。带「停止任务」和「接管控制」的界面通过挂载的 OSR 页面和 `setInteractionLocked` 启用。
+**启用遥控或桌面自动化**：先给应用 JVM 配置带 JCEF 的 JBR 和 [JVM 参数](Desktop_Automation.md#configure-the-application-jvm)，再初始化引擎并创建 `KBPage`。普通操作直接用 `KBPage`。需要诊断或原生对话框时先调用 `page.debug.enable()`。OSR 默认使用 Remote CEF，可用 `-Dkbrowser.jcef.remote=false` 切换为本地 OSR。带「停止任务」和「接管控制」的界面通过挂载的 OSR 页面和 `setInteractionLocked` 启用。
+
+### 桌面 Markdown 和 PDF 导出
+
+```kotlin
+import java.nio.file.Files
+import java.nio.file.Path
+import xyz.kbrowser.webview.KBMarkdown
+import xyz.kbrowser.webview.KBPdf
+
+val html = KBMarkdown.toHtml(markdown)
+Files.write(Path.of("report.pdf"), KBPdf.fromHtml(html))
+
+val fonts = mapOf("Report Mongolian" to Files.readAllBytes(Path.of("Mongolian.ttf")))
+val pdfFromCustomHtml = KBPdf.fromHtml(customHtml, fonts = fonts)
+```
+
+`KBMarkdown.toHtml(markdown, css)` 返回完整的 HTML 字符串，无需初始化浏览器。它支持 CommonMark 和 GitHub 风格表格，会转义 Markdown 内嵌的 HTML。可选的 `css` 会追加到默认样式表。
+
+`KBPdf.fromHtml(html, fonts)` 是挂起函数，接收可信的 HTML 文档或片段，返回 PDF 字节。HTML 可以来自 `KBMarkdown.toHtml`，也可以由调用方自己的渲染器生成。打印排版由 HTML 的 CSS 决定，可用 `@page` 指定纸张大小和页边距。PDF 导出需要先初始化 KBrowser 并启用 OSR。
+
+`fonts` 可省略。键是 CSS 中使用的字体族名，值是 TTF、OTF 或 WOFF2 等字体文件的字节。上例中的自定义 HTML 在 CSS 里使用 `'Report Mongolian'`。KBrowser 会在打印前加载传入的字体。系统已安装的字体可直接在 CSS 中指定。
 
 `KBPage` 是通过 `KBrowser.newPage()` 创建的桌面 JVM 自动化入口。移动端使用 [KBWebView](#2-kbwebview--ui-组件层) 显示和承载网页。
 
@@ -365,7 +388,7 @@ when (result) {
 }
 ```
 
-滚动结果的 `detail` 例如 `scrolled dx=0.0 dy=160.0`。到边界或目标不能滚动时使用 `unchanged dx=0.0 dy=0.0`。原生对话框可通过 `page.debug.enable()` 启用捕获，再用 `page.debug.inspect().activeDialog` 查询并应答。macOS 桌面默认走本地离屏 JCEF，显式切回远程模式时原生对话框自动应答受限。
+滚动结果的 `detail` 例如 `scrolled dx=0.0 dy=160.0`。到边界或目标不能滚动时使用 `unchanged dx=0.0 dy=0.0`。原生对话框可通过 `page.debug.enable()` 启用捕获，再用 `page.debug.inspect().activeDialog` 查询，然后调用 `page.debug.respondDialog(...)` 应答。JBR 25.0.4.1 上的结果见 [macOS 弹窗测试](Desktop_Automation.md#jcef-remote-mode)。
 
 ---
 

@@ -20,7 +20,10 @@ import xyz.kbrowser.webview.KBrowser
 import xyz.kbrowser.webview.OperationResult
 import xyz.kbrowser.webview.SnapshotMode
 import xyz.kbrowser.webview.SnapshotOptions
+import xyz.kbrowser.webview.debug.DialogType
 import xyz.kbrowser.webview.initializeKBrowser
+import xyz.kbrowser.webview.isAutomationActive
+import org.cef.CefApp
 import java.nio.file.Files
 import javax.swing.JFrame
 import kotlin.io.path.writeText
@@ -28,7 +31,8 @@ import kotlin.system.exitProcess
 
 fun main(args: Array<String>) {
     val status = try {
-        runBlocking { runSdkSmoke(useOsr = "--windowed" !in args) }
+        val useOsr = "--windowed" !in args
+        runBlocking { runSdkSmoke(useOsr, mount = !useOsr || "--mounted" in args) }
         0
     } catch (error: Exception) {
         error.printStackTrace()
@@ -38,7 +42,7 @@ fun main(args: Array<String>) {
     exitProcess(status)
 }
 
-private suspend fun runSdkSmoke(useOsr: Boolean) {
+private suspend fun runSdkSmoke(useOsr: Boolean, mount: Boolean) {
     val temp = Files.createTempDirectory("kbrowser-sdk-smoke-")
     val fixture = temp.resolve("fixture.html")
     fixture.writeText(TEST_PAGE)
@@ -50,9 +54,9 @@ private suspend fun runSdkSmoke(useOsr: Boolean) {
             val page = if (useOsr) KBrowser.newPage(viewportWidth = 1280, viewportHeight = 720)
                 else KBrowser.newPage()
             val view = page.webView as JvmWebView
-            if (!useOsr) {
+            if (mount) {
                 withContext(Dispatchers.Main) {
-                    window = JFrame("KBrowser windowed SDK test").apply {
+                    window = JFrame("KBrowser desktop SDK test").apply {
                         add(ComposePanel().apply { setContent { KBWebView(page.webView, Modifier.fillMaxSize()) } })
                         setSize(1080, 720)
                         setLocationByPlatform(true)
@@ -61,8 +65,17 @@ private suspend fun runSdkSmoke(useOsr: Boolean) {
                 }
             }
             page.debug.enable()
+            page.setInteractionLocked(true)
+            check(page.isAutomationActive)
             page.loadUrl(fixture.toUri().toString())
             check(view.isOSR == useOsr) { "Expected isOSR=$useOsr, actual=${view.isOSR}" }
+            page.waitFor(selector = "[data-startup-alert-returned]")
+            if (CefApp.isRemoteEnabled()) {
+                check(page.evaluateJavascript("String(window.alert).includes('[native code]')") == "false")
+            }
+            check(page.debug.inspect().activeDialog == null)
+            page.setInteractionLocked(false)
+            check(!page.isAutomationActive)
             verify(page)
             println("Verified actual JCEF mode: isOSR=${view.isOSR}")
         }
@@ -75,7 +88,7 @@ private suspend fun runSdkSmoke(useOsr: Boolean) {
 }
 
 private suspend fun verify(page: KBPage) {
-    val names = setOf("浮窗", "加载更多列表", "横向列表", "浮窗页脚", "提交", "原生确认", "礼品包装")
+    val names = setOf("浮窗", "加载更多列表", "横向列表", "浮窗页脚", "提交", "原生提示", "原生确认", "原生输入", "礼品包装")
     page.waitFor(selector = "#popup")
     // Native windows can report load complete before Chromium publishes their AX tree.
     val refs = withTimeout(10_000) {
@@ -95,7 +108,6 @@ private suspend fun verify(page: KBPage) {
     val wide = ref("横向列表")
     val footer = ref("浮窗页脚")
     val submit = ref("提交")
-    val confirm = ref("原生确认")
     val checked = ref("礼品包装")
 
     val zero = Positions(0, 0, 0, 0, 0)
@@ -126,17 +138,37 @@ private suspend fun verify(page: KBPage) {
     check(page.evaluateJavascript("window.hits") == "0")
     page.evaluateJavascript("document.getElementById('blocker').remove()")
 
-    val interrupted = page.click(confirm)
-    check(interrupted is OperationResult.Success && !interrupted.verified) { interrupted }
-    check(page.debug.inspect().activeDialog?.message == "SDK test confirm")
-    check(page.debug.respondDialog(accept = true))
-    check(page.evaluateJavascript("window.answer") == "true")
+    suspend fun respondToDialog(name: String, type: DialogType, message: String, prompt: String? = null) {
+        val interrupted = page.click(ref(name))
+        check(interrupted is OperationResult.Success && !interrupted.verified) { "$type: $interrupted" }
+        val dialog = page.debug.inspect().activeDialog
+        check(dialog?.type == type && dialog.message == message) { "Expected $type: $dialog" }
+        check(page.debug.respondDialog(accept = true, promptText = prompt)) { "Could not respond to $type" }
+    }
+
+    check(page.evaluateJavascript("String(window.alert).includes('[native code]')") == "true")
+    page.setInteractionLocked(true)
+    check(page.isAutomationActive)
+    val clickDuringAutomation = page.click(ref("原生提示"))
+    check(clickDuringAutomation is OperationResult.Success && clickDuringAutomation.verified) { clickDuringAutomation }
+    check(page.evaluateJavascript("window.alertDismissed") == "true")
+    check(page.debug.inspect().activeDialog == null)
+    page.setInteractionLocked(false)
+    check(!page.isAutomationActive)
+    check(page.evaluateJavascript("String(window.alert).includes('[native code]')") == "true")
+    if (!CefApp.isRemoteEnabled()) {
+        respondToDialog("原生提示", DialogType.ALERT, "SDK test alert")
+        respondToDialog("原生确认", DialogType.CONFIRM, "SDK test confirm")
+        check(page.evaluateJavascript("window.answer") == "true")
+        respondToDialog("原生输入", DialogType.PROMPT, "SDK test prompt", prompt = "SDK answer")
+        check(page.evaluateJavascript("window.promptAnswer") == "SDK answer")
+    }
     check(page.click(submit).success)
     check(page.evaluateJavascript("window.hits") == "1")
     val png = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47)
     val screenshot = requireNotNull(page.screenshot())
     check(screenshot.take(4) == png.toList())
-    println("KBPage SDK passed: nested scrolling, boundaries, live reads, occlusion, native confirm, and screenshots.")
+    println("KBPage SDK passed: nested scrolling, boundaries, live reads, occlusion, automation alert suppression, and screenshots.")
 }
 
 private data class Positions(val page: Int, val popup: Int, val list: Int, val wide: Int, val loaded: Int)
@@ -172,10 +204,14 @@ private val TEST_PAGE = """
     </section>
     <section id="actions">
       <button id="submit">提交</button><div id="blocker"></div>
+      <button onmousedown="alert('SDK test alert'); window.alertDismissed = true">原生提示</button>
       <button onmousedown="window.answer = confirm('SDK test confirm')">原生确认</button>
+      <button onmousedown="window.promptAnswer = prompt('SDK test prompt')">原生输入</button>
       <input id="gift" type="checkbox" aria-label="礼品包装">
     </section>
     <script>
+    alert('SDK startup alert');
+    document.body.dataset.startupAlertReturned = '';
     window.hits = 0;
     document.getElementById('submit').addEventListener('click', () => ++window.hits);
     document.getElementById('gift').checked = true;
