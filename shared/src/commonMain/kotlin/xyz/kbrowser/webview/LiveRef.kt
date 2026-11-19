@@ -2,6 +2,7 @@ package xyz.kbrowser.webview
 
 import kotlinx.serialization.json.*
 import xyz.kbrowser.webview.debug.KBDebug
+import xyz.kbrowser.webview.debug.executeCdp
 
 internal fun cdpPayload(response: String, field: String): JsonObject? {
     var payload = Json.parseToJsonElement(response) as? JsonObject ?: return null
@@ -86,7 +87,7 @@ internal class LiveRef(private val debug: KBDebug, private val node: AxNode, pri
     }
 
     suspend fun point(scroll: Boolean = true, requireEnabled: Boolean = true): JsonObject =
-        run(POINT, JsonPrimitive(scroll), JsonPrimitive(requireEnabled))
+        run(pointerPoint(waitForLayout = true), JsonPrimitive(scroll), JsonPrimitive(requireEnabled))
 
     suspend fun upload(paths: List<String>) {
         val state = run("return { fileInput: this.matches('input[type=file]') };")
@@ -99,27 +100,6 @@ internal class LiveRef(private val debug: KBDebug, private val node: AxNode, pri
         checkCommandReply(response, "DOM.setFileInputFiles")
     }
 
-    suspend fun mouse(type: String, x: Double, y: Double, dx: Int = 0, dy: Int = 0, dragging: Boolean = false) {
-        val response = command("Input.dispatchMouseEvent", buildJsonObject {
-            put("type", type)
-            put("x", x)
-            put("y", y)
-            when (type) {
-                "mousePressed", "mouseReleased" -> {
-                    put("button", "left")
-                    put("buttons", if (type == "mousePressed") 1 else 0)
-                    put("clickCount", 1)
-                }
-                "mouseMoved" -> if (dragging) put("buttons", 1)
-                "mouseWheel" -> {
-                    put("deltaX", dx)
-                    put("deltaY", dy)
-                }
-            }
-        })
-        checkCommandReply(response, type)
-    }
-
     private fun checkCommandReply(response: String, action: String) {
         var payload = Json.parseToJsonElement(response) as? JsonObject
             ?: error("Invalid browser response for $action")
@@ -129,10 +109,10 @@ internal class LiveRef(private val debug: KBDebug, private val node: AxNode, pri
         }
     }
 
-    companion object {
-        // Resolve and scroll the element itself, including nested scroll containers. Test
-        // the resulting point against the exact DOM element (or its composed descendants).
-        private val POINT = """
+}
+
+// Resolve and scroll the element itself, then verify hit identity.
+internal fun pointerPoint(waitForLayout: Boolean): String = """
             const el = this;
             const doc = el.ownerDocument;
             const win = doc.defaultView;
@@ -149,6 +129,7 @@ internal class LiveRef(private val debug: KBDebug, private val node: AxNode, pri
                 }
             }
             let point = measure();
+            ${if (waitForLayout) """
             if (before.x !== point.x || before.y !== point.y) {
                 for (let i = 0; i < 5; i++) {
                     await new Promise(resolve => {
@@ -161,6 +142,7 @@ internal class LiveRef(private val debug: KBDebug, private val node: AxNode, pri
                     if (stable) break;
                 }
             }
+            """ else ""}
             if (!el.isConnected) return { detached: true };
             let { x, y } = point;
             const { width, height } = point;
@@ -201,10 +183,8 @@ internal class LiveRef(private val debug: KBDebug, private val node: AxNode, pri
                 if (frame.ownerDocument.elementFromPoint(x, y) !== frame)
                     return { reason: 'click intercepted outside the target frame' };
             }
-            return { ...point, x, y };
+            return { ...point, x, y, documentX: x + win.top.scrollX, documentY: y + win.top.scrollY };
         """.trimIndent()
-    }
-}
 
 internal suspend fun snapshotScope(
     debug: KBDebug, documentId: Long, loaderId: String, selector: String

@@ -106,9 +106,11 @@ KBrowser provides two Web-to-Native communication mechanisms:
 | `var backgroundColor: Color` | Web page background color, default black. On JVM, sets both the outer Swing container and the CEF rendering layer; no-op on Android/iOS |
 | `val debug: KBDebug` | CDP debug API (see [Debug API](#9-debug-api-kbdebug)) |
 | `var onNewWindowRequest: ((url: String) -> Unit)?` | Callback for new tab/window requests; silently discarded if null |
-| `setInteractionLocked(locked: Boolean)` | Locks/unlocks user interaction. When `true`, overlays an AWT intercept layer that blocks all user mouse/keyboard input; automation (CDP) is unaffected. The overlay renders mouse trail and click ripple animations. **JVM only; no-op on Android/iOS.** |
-| `updateMouseTrail(viewportX: Int, viewportY: Int)` | Updates mouse trail position on the overlay (viewport CSS pixels). Called automatically by coordinate-based automation methods. **JVM only.** |
+| `setInteractionLocked(locked: Boolean)` | Desktop OSR automation overlay. Locking shows an animated edge with Stop Task and Take Over buttons, and blocks user input inside the browser while CDP continues. |
+| `updateMouseTrail(viewportX: Int, viewportY: Int)` | Updates the indicator on the locked overlay in viewport CSS pixels. Ref and coordinate pointer operations update it automatically. |
 | `var onFileDialogRequest: ((request: KBFileDialogRequest, callback: KBFileDialogCallback) -> Unit)?` | Callback for file dialog requests. When set, file selection is delegated to the caller; when not set, file dialogs are silently cancelled. |
+
+On desktop OSR, import `xyz.kbrowser.webview.setInteractionLocked` and call `page.setInteractionLocked(true, onStop = { … }, onTakeover = { … })`. Stop Task invokes `onStop` and Take Over invokes `onTakeover`. Each callback can suspend. Successful completion releases the input lock, and failure keeps it locked and offers a retry. Stop Task is disabled when no stop callback is provided. Pass `text = AutomationOverlayText(...)` to supply the status, button, pending, failure, and disabled-tooltip text from the host’s localization resources.
 
 ### Composable Usage Example
 
@@ -141,7 +143,11 @@ fun BrowserScreen() {
 
 ## 3. KBPage — Automation Layer
 
-`KBPage` is a coroutine-based wrapper around `KBWebView`. All its `suspend` methods internally switch to `Dispatchers.Main`, so they can be safely called from any coroutine context. Created via `KBrowser.newPage()`.
+**Desktop remote control and automation** use the public `KBPage` API. Configure the [application JVM flags](Desktop_Automation.md#configure-the-application-jvm) and initialize KBrowser before creating a page. Use `page.debug.enable()` for diagnostics and native JavaScript dialogs. `-Dkbrowser.jcef.remote=true` selects only the OSR process mode. To show Stop Task and Take Over, mount an OSR page and call `setInteractionLocked`.
+
+`KBPage` is the coroutine-based desktop JVM automation API. Create it with `KBrowser.newPage()`. Use [KBWebView](#2-kbwebview--ui-component-layer) to host web content on mobile.
+
+Run `./gradlew :desktopApp:verifyDesktopSdk :desktopApp:verifyDesktopSdkWindowed` with a JCEF-enabled JBR to verify both render modes. The windowed task requires a desktop and opens a test window. On JVM, the read-only `JvmWebView.isOSR` reports the actual render mode, including startup fallback. The remote JCEF switch controls the process mode and is available with OSR. The Demo MCP server is an optional AI test harness.
 
 ### Properties
 
@@ -149,17 +155,21 @@ fun BrowserScreen() {
 |----------|------|-------------|
 | `uuid` | `String` | Unique string ID generated at creation |
 | `webView` | `KBWebView` | The underlying WebView instance |
+| `backgroundColor` | `Color` | Read or set the page background |
 | `debug` | `KBDebug` | CDP debug API, delegated to the underlying WebView (see [Debug API](#9-debug-api-kbdebug)) |
 
 ### StateFlows
 
-Delegates directly to `KBWebView`: `currentUrl`, `currentTitle`, `loadingState`, `progress`.
+Read `currentUrl`, `currentTitle`, `loadingState`, and `progress` through `page.webView`.
 
 ### Navigation
 
 | Method | Description |
 |--------|-------------|
 | `suspend loadUrl(url: String)` | Loads the URL and suspends until `onPageFinished`. Cancelling calls `stopLoading()`. |
+| `suspend reload()` | Reloads the page and waits for completion. Take a fresh snapshot before using refs |
+| `suspend goBack(timeoutMs: Long = 15_000)` | Goes back and waits for the page. Throws on timeout or absent history |
+| `suspend waitFor(text, textGone, urlPattern, timeoutMs = 10_000, selector = null, state = "visible")` | Waits for all supplied conditions. CSS states are `visible`, `hidden`, `attached`, and `detached`. Supply at least one condition. Throws on timeout |
 | `suspend evaluateJavascript(script: String): String` | Evaluates Javascript, returns result as string |
 | `suspend clearCacheAndCookies()` | Clears cache and cookies |
 | `suspend screenshot(): ByteArray?` | CDP screenshot, PNG bytes in CSS pixel size |
@@ -169,68 +179,65 @@ Delegates directly to `KBWebView`: `currentUrl`, `currentTitle`, `loadingState`,
 
 | Method | Description |
 |--------|-------------|
-| `setInteractionLocked(locked: Boolean)` | Locks/unlocks user interaction. JVM only; no-op on Android/iOS. |
-| `updateMouseTrail(viewportX: Int, viewportY: Int)` | Updates mouse trail position. Called automatically by coordinate-based methods. |
+| `setInteractionLocked(locked: Boolean)` | Desktop OSR automation overlay. Locking shows an animated edge with Stop Task and Take Over buttons, and blocks user input inside the browser while CDP continues. |
+| `updateMouseTrail(viewportX: Int, viewportY: Int)` | Updates the indicator on the locked overlay in viewport CSS pixels. Ref and coordinate pointer operations update it automatically. |
 
-### AXTree (Accessibility Tree)
+### Snapshots and live reads
 
-| Method | Description |
-|--------|-------------|
-| `suspend snapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): SnapshotResult` | Returns a `SnapshotResult` containing both the YAML string and the raw `AxTreeData` from the same fetch, so their refids are consistent. This is the public way to fetch the AX tree (`getRawAxTree()` is internal). |
-| `AxTreeData.getCleanedAxTree(): AxTreeData` | Extension: **filters nodes within the current viewport** (`centerX ∈ [scrollX, scrollX + innerWidth]` and `centerY ∈ [scrollY, scrollY + innerHeight]`), and re-computes `totalElements/visibleElements/hiddenElements`. Uses the same viewport-range logic as `toYamlSnapshot(SnapshotMode.VIEWPORT)`. |
-| `AxTreeData.toYamlSnapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): String` | Converts to KBrowser YAML Snapshot format (standard YAML structure). |
+| Method | Return value and usage |
+|---|---|
+| `suspend snapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): SnapshotResult` | Returns `yaml: String` and `rawTree: AxTreeData` from the same capture |
+| `suspend snapshot(mode: SnapshotMode, options: SnapshotOptions): SnapshotResult` | Applies the options below to the YAML. The raw tree still comes from the same capture |
+| `suspend readElement(refid: String, attribute: String? = null): JsonObject` | Reads the current DOM element for a snapshot ref. See the fields below |
+| `AxTreeData.getCleanedAxTree(): AxTreeData` | Filters visible nodes whose boxes intersect the viewport and recomputes counts for the debug overlay |
+| `AxTreeData.toYamlSnapshot(mode, options)` | Serializes a previously captured tree. Use `KBPage.snapshot` for CSS subtree scoping |
 
-Extension functions are pure Kotlin computations that execute in the caller's coroutine context.
+`VIEWPORT` includes nodes whose boxes intersect the viewport and their semantic context. `CLEAN` also includes off-screen nodes. Both modes clean the accessibility tree and emit refs for controls and selected semantic nodes.
 
-#### SnapshotMode Enum
+| `SnapshotOptions` field | Default | Effect |
+|---|---|---|
+| `compact` | `true` | Omits empty branches |
+| `interactive` | `false` | Keeps ref-bearing nodes, including scrollable containers and selected heading or table nodes |
+| `depth` | `null` | Maximum output depth, with roots at depth 0 |
+| `selector` | `null` | Restricts output to the first matching CSS subtree on JVM/CDP |
+| `urls` | `false` | Includes available `href` attributes |
+| `maxCharacters` | `null` | Omits whole nodes when over budget and marks the output with `truncated: true` |
+
+YAML includes `url`, viewport dimensions, page scroll offsets, and `nodes`. `CLEAN` adds document dimensions. A node can include `role`, `refid`, `text`, AX state fields, `hint`, `occludedBy`, and `children`. YAML state values are strings, such as `checked: "true"`. `occludedBy` reports the blocker at the node's center when sampled. It can refer to a withheld ref or a `backend:<id>` marker. Clicks check the live hit point again.
+
+`readElement` returns `tag`, `text`, `value`, `checked`, `disabled`, `attribute`, and `rect`. The value, checked state, and requested attribute can be null. The checked state can be a native Boolean or an ARIA state string. The rectangle has `x`, `y`, `width`, and `height` in CSS viewport pixels.
 
 ```kotlin
-enum class SnapshotMode {
-    VIEWPORT,  // Viewport-only compact serialization, suitable for AI consumption
-    CLEAN      // Full-page compact serialization, noise removed but all nodes preserved (including off-viewport)
-}
-```
-
-| Mode | Off-viewport Nodes | StaticText / Pseudo-elements | Empty Containers | Use Case |
-|------|-------------------|------------------------------|-----------------|----------|
-| `VIEWPORT` | Filtered out | Filtered out | Filtered out | AI consumption, minimal tokens |
-| `CLEAN` | Preserved | Filtered out | Filtered out | Full page structure needed, minus noise |
-
-#### SnapshotResult Data Class
-
-```kotlin
-data class SnapshotResult(
-    val yaml: String,       // KBrowser YAML Snapshot string, for AI consumption
-    val rawTree: AxTreeData // Raw data from the same fetch, refids consistent with yaml
+val result = page.snapshot(
+    SnapshotMode.CLEAN,
+    SnapshotOptions(interactive = true, selector = "#checkout")
 )
+println(result.yaml)
+val ref = result.rawTree.nodes.single { !it.ignored && it.role == "button" && it.text == "Checkout" }.refid
+println(page.readElement(ref))
+val click = page.click(ref)
+println(click)
 ```
 
-> `yaml` and `rawTree` come from the same fetch, so their refids are consistent. Refids may change between two `snapshot()` calls — never mix data from different calls.
+### Ref-based interaction
 
-#### Usage Example
+Call `snapshot()` first and use refs from the current page. A new document gets new refs. Missing or ambiguous stale refs throw `ElementNotFoundException`.
+
+| Method | Return value and usage |
+|---|---|
+| `suspend click(refid: String): OperationResult` | On JVM, resolves the live DOM node, scrolls, measures, and checks the hit point before dispatching CDP pointer input. Read page state to confirm the business outcome |
+| `suspend hover(refid: String)` | Moves the pointer to the current hit point |
+| `suspend scroll(refid: String, deltaX: Int, deltaY: Int): OperationResult` | Scrolls the specified element and reports the actual `dx/dy`. A scroll boundary returns a successful `unchanged` result |
+| `suspend scrollPage(deltaX: Int, deltaY: Int): OperationResult` | Scrolls the main document and reports the actual `dx/dy` |
+| `suspend scrollIntoView(refid: String): OperationResult` | Scrolls the element into view. On success, `detail` contains the post-scroll rectangle as JSON |
+| `suspend drag(startRefid: String, endRefid: String): OperationResult` | Checks both endpoints, moves with the button held, and releases it. A normal dispatch returns `Acknowledged` |
 
 ```kotlin
-// Get viewport-only YAML for AI, with raw data preserved
-val result = page.snapshot(SnapshotMode.VIEWPORT)
-val yaml = result.yaml          // For AI
-val rawTree = result.rawTree    // Raw data for further processing
-
-// Get full-page YAML (includes off-viewport nodes)
-val fullResult = page.snapshot(SnapshotMode.CLEAN)
+page.scrollPage(deltaX = 0, deltaY = 500)
+page.scroll(popupRef, deltaX = 0, deltaY = 160)
+page.scroll(listRef, deltaX = 0, deltaY = 800)
+val intoView = page.scrollIntoView(footerRef)
 ```
-
-### Interaction (refid-based)
-
-Run `snapshot()` first to populate the node cache. Throws `ElementNotFoundException` if the refid does not exist.
-
-#### Coordinate Mode (Physical System Events)
-
-| Method | Description |
-|--------|-------------|
-| `suspend click(refid: String): OperationResult` | Physical click on element coordinates. Verifies via `elementFromPoint` after click. |
-| `suspend hover(refid: String)` | Physical hover on element coordinates |
-| `suspend scroll(refid: String, deltaX: Int, deltaY: Int): OperationResult` | Physical scroll on element coordinates. Verifies via `scrollTop` comparison. |
-| `suspend drag(startRefid: String, endRefid: String)` | Physical drag between start and end elements |
 
 #### JS Mode (DOM Event Simulation)
 
@@ -245,9 +252,9 @@ Run `snapshot()` first to populate the node cache. Throws `ElementNotFoundExcept
 
 | Method | Description |
 |--------|-------------|
-| `suspend clickByCoordinates(x: Int, y: Int): OperationResult` | CDP `Input.dispatchMouseEvent`. Verifies target exists at coordinates after click. |
+| `suspend clickByCoordinates(x: Int, y: Int): OperationResult` | Dispatches a coordinate click and returns `Acknowledged`. |
 | `suspend hoverByCoordinates(x: Int, y: Int)` | CDP hover |
-| `suspend scrollByCoordinates(x: Int, y: Int, deltaX: Int, deltaY: Int): OperationResult` | CDP wheel scroll. Verifies scroll position changed. |
+| `suspend scrollByCoordinates(x: Int, y: Int, deltaX: Int, deltaY: Int): OperationResult` | Sends wheel input at the coordinates and returns `Acknowledged`. |
 | `suspend dragByCoordinates(startX: Int, startY: Int, endX: Int, endY: Int)` | CDP drag sequence |
 
 ### Keyboard
@@ -257,7 +264,7 @@ Run `snapshot()` first to populate the node cache. Throws `ElementNotFoundExcept
 | `suspend press(key: KeyboardKey)` | Presses and releases a single key |
 | `suspend pressKeyCombination(modifier: KeyboardKey, key: KeyboardKey)` | Key combination, e.g. `Ctrl+A` |
 | `suspend typeChar(char: Char)` | Types a single character |
-| `suspend type(text: String)` | Types text character-by-character with 30~150ms random delay. Caller is responsible for focusing the target element first. |
+| `suspend type(text: String)` | Types characters into the focused element. The caller manages focus. |
 
 ### File Upload
 
@@ -296,9 +303,9 @@ Run `snapshot()` first to populate the node cache. Throws `ElementNotFoundExcept
 
 | Method | Description |
 |--------|-------------|
-| `suspend click(): OperationResult` | Physical click on element center. Returns verification result. |
+| `suspend click(): OperationResult` | Dispatches a click at the element's center. |
 | `suspend hover()` | Physical hover |
-| `suspend scroll(deltaX, deltaY): OperationResult` | Physical scroll. Returns verification result. |
+| `suspend scroll(deltaX, deltaY): OperationResult` | Dispatches wheel input at the element's coordinates. |
 | `suspend fill(value: String): OperationResult` | Click to focus → wait 100ms → set value via JS and fire events. Verifies `el.value` matches. |
 | `suspend type(text: String): OperationResult` | Click to focus → Ctrl+A → Delete → character-by-character physical input. Verifies `el.value` matches. |
 | `suspend focus()` | Click to focus |
@@ -343,79 +350,23 @@ Run `snapshot()` first to populate the node cache. Throws `ElementNotFoundExcept
 
 ---
 
-## 5. Operation Verification
+## 5. Operation Results
 
-Interaction methods (`click`, `fill`, `type`, `scroll`) return an `OperationResult` that programmatically verifies whether the operation succeeded. This allows callers (especially AI agents) to detect failures without re-fetching a full page snapshot.
-
-> **Anti-bot safety**: All verification uses read-only JS APIs (`elementFromPoint`, `el.value`, `scrollTop`). Zero detection risk.
-
-### OperationResult
+| Type | Fields | Meaning |
+|---|---|---|
+| `OperationResult.Success` | `action`, `verified`, `detail` | `success=true`. Ref click verification covers the hit check before pressing. Use `readElement` or `debug.inspect()` to read the page's resulting state. A native dialog interruption sets `verified=false` and can be answered through `debug.respondDialog` |
+| `OperationResult.Failure` | `action`, `reason`, `recoverable` | `success=false`. One example is `click intercepted by div#overlay` |
+| `OperationResult.Acknowledged` | `success=true` | Input was dispatched without result verification. Used for coordinate clicks, coordinate wheel events, and normal ref drags |
 
 ```kotlin
-sealed class OperationResult {
-    abstract val success: Boolean
-
-    data class Success(
-        val action: String,       // "click", "fill", "type", "scroll"
-        val verified: Boolean,    // true = programmatically verified; false = event dispatched but identity not confirmed
-        val detail: String = ""   // e.g. "hit #submitBtn", "value='hello'", "scrollTop: 0 → 150"
-    ) : OperationResult()
-
-    data class Failure(
-        val action: String,
-        val reason: String,       // e.g. "hit #overlay, expected #submitBtn (occluded?)"
-        val recoverable: Boolean = true
-    ) : OperationResult()
-
-    data object Acknowledged : OperationResult()  // dispatched but not verifiable (e.g. hover)
+when (val result = page.click(ref)) {
+    is OperationResult.Failure -> println(result.reason)
+    is OperationResult.Success -> println(result.detail)
+    OperationResult.Acknowledged -> println("Input dispatched")
 }
 ```
 
-### Verification Strategies
-
-| Operation | Strategy | Detail |
-|-----------|----------|--------|
-| **click** (with refid) | `document.elementFromPoint()` matches target `id`/`tagName`, walking up DOM tree | Detects occlusion by overlays/modals |
-| **clickByCoordinates** | `elementFromPoint()` confirms an element exists at the click point | No identity check without target info |
-| **fill / type** | Reads back `el.value` (or `el.innerText` for contenteditable) and compares with expected value | Detects silent input failures |
-| **scroll** | Compares `scrollTop` (or `window.scrollY`) before and after | Detects no-op scrolls |
-
-### Usage
-
-```kotlin
-// Check result
-val result = page.click("r12")
-if (!result.success) {
-    println("Click failed: $result")
-    // AI can decide: close overlay and retry, or switch to jsClick
-}
-
-// Ignore result (also valid)
-page.click("r12")
-locator.fill("hello")
-
-// Occlusion detection
-val result = page.click("r15")
-if (result is OperationResult.Failure) {
-    println(result.reason)  // "hit #cookie-banner, expected #submitBtn (occluded?)"
-    // Close the banner, re-snapshot, retry
-}
-
-// Fill verification
-val fillResult = locator.fill("user@email.com")
-if (fillResult is OperationResult.Success && fillResult.verified) {
-    println("Confirmed: ${fillResult.detail}")  // "value='user@email.com'"
-}
-```
-
-### Methods Returning OperationResult
-
-| Class | Methods |
-|-------|--------|
-| `KBPage` | `click(refid)`, `scroll(refid, dx, dy)`, `clickByCoordinates(x, y)`, `scrollByCoordinates(x, y, dx, dy)` |
-| `KBLocator` | `click()`, `scroll(dx, dy)`, `fill(value)`, `type(text)`, `jsFill(value)`, `jsType(text)` |
-
-Methods that cannot be verified (`hover`, `drag`, keyboard events) retain their original `Unit` return type.
+A scroll result can report `scrolled dx=0.0 dy=160.0`. At a boundary or on an element that cannot scroll, it reports `unchanged dx=0.0 dy=0.0`. Enable native dialog capture with `page.debug.enable()`, read `page.debug.inspect().activeDialog`, then respond. macOS desktop defaults to local off-screen JCEF. Opting into remote JCEF limits native dialog responses on macOS.
 
 ---
 
@@ -445,15 +396,19 @@ data class AxNode(
     val iframeSrc: String?,
     val selector: String,       // Dynamic unique CSS selector, regenerated on every snapshot()
     val occludedBy: String?,    // refid of the element occluding this node's center, or null
-    val nodeId: String,         // CDP AX node ID (from Accessibility.getFullAXTree's nodeId field),
-                                // used with childIds to build the real DOM hierarchy;
-                                // equals refid on the JS-injection path
-    val childIds: List<String>  // CDP AX child node ID list, referencing other nodes' nodeId.
-                                // Absolutely-positioned elements (dropdowns, popups) have visual
-                                // coordinates outside their DOM parent, so coordinate-containment
-                                // would mis-assign parents; childIds provides the correct hierarchy
+    val nodeId: String,
+    val childIds: List<String>,
+    val backendNodeId: Long?,
+    val documentBackendNodeId: Long?,
+    val documentLoaderId: String?,
+    val ignored: Boolean,
+    val state: Map<String, String>,
+    val hint: String?
 )
 ```
+
+`childIds` link to node `refid` values in the raw tree, while `nodeId` is the browser AX ID. `state` carries AX properties and hints such as scrollability. YAML can omit raw nodes.
+
 
 ### AxTreeData
 
@@ -480,7 +435,7 @@ data class AxTreeData(
 ```kotlin
 enum class SnapshotMode {
     VIEWPORT,  // Viewport-only compact serialization, suitable for AI consumption
-    CLEAN      // Full-page compact serialization, noise removed but all nodes preserved (including off-viewport)
+    CLEAN      // Full-page compact serialization, includes off-viewport nodes in the cleaned semantic tree
 }
 ```
 
@@ -619,7 +574,6 @@ interface KBDebug {
     suspend fun respondDialog(accept: Boolean, promptText: String? = null): Boolean
     suspend fun snapshot(): DebugSnapshot
     suspend fun getResponseBody(requestId: String): String?
-    suspend fun executeCdp(method: String, params: String): String?
 }
 ```
 
@@ -632,7 +586,6 @@ interface KBDebug {
 | `respondDialog(accept, promptText?)` | Respond to the active JS dialog (alert/confirm/prompt). Returns `true` if a dialog was present and handled. |
 | `snapshot()` | Point-in-time health snapshot: JS heap, DOM nodes, error counts, crash status. For periodic monitoring (not post-action queries — use `inspect()` for that). |
 | `getResponseBody(requestId)` | Fetch a network response body by `requestId` (from `PageInspection.requests`). CDP caches bodies with eviction — call soon after request completes. |
-| `executeCdp(method, params)` | Raw CDP escape hatch. E.g. `executeCdp("Runtime.evaluate", """{"expression":"1+1"}""")`. |
 
 ### PageInspection
 

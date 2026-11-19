@@ -34,7 +34,7 @@ In `gradle/libs.versions.toml`:
 
 ```toml
 [versions]
-kbrowser = "0.1.0-alpha46"
+kbrowser = "0.2.0"
 
 [libraries]
 kbrowser = { module = "io.github.lzdev42:kbrowser", version.ref = "kbrowser" }
@@ -78,6 +78,8 @@ org.gradle.java.home=/Users/yourname/Library/Java/JavaVirtualMachines/jbrsdk_jce
 > `compose.desktop.application.javaHome` only affects the `:run` task — it does not cover the daemon itself nor other `JavaExec` tasks, so it is not recommended. `nativeDistributions` (DMG/MSI/DEB) bundles the JBR, so distributed apps are self-contained and require none of the above.
 >
 > **Verify**: `ps -o comm= -p $(jps | grep GradleDaemon | awk '{print $1}')` shows the JBR path when configured correctly.
+
+**Enable desktop automation** by putting the flags above on the application JVM and initializing KBrowser before using `KBrowser.newPage()` and `KBPage`. Call `page.debug.enable()` for diagnostics and native JavaScript dialogs. The optional `-Dkbrowser.jcef.remote=true` JVM property selects the OSR process mode. SDK automation uses in-process CDP. See [Desktop automation setup](docs/Desktop_Automation.md).
 
 ### 3. Initialize the engine (OSR usage)
 
@@ -210,7 +212,7 @@ Full API documentation: [docs/KBrowser_API_Reference.md](docs/KBrowser_API_Refer
 
 ### AI Agent Tool Layer
 
-Using KBrowser with AI agents? Don't expose dozens of APIs to the model — [`BrowserTools`](docs/AI_Tools.md) collapses the automation surface into **7 tools** (navigate / snapshot / act / observe / tabs / eval) with refid handles, automatic occlusion fallback, and errors-as-data. Embed it in your host (`listSpecs()` + `call()`) — see [AI_Tools.md](docs/AI_Tools.md). The demo also ships an MCP stdio mode, but it is a **debug backdoor** for developing KBrowser itself with an AI assistant, not a feature of the library.
+Using KBrowser with AI agents? Don't expose dozens of APIs to the model — [`BrowserTools`](docs/AI_Tools.md) collapses the automation surface into **7 tools** (navigate / navigate_back / snapshot / act / get / observe / tabs) with refid handles, automatic occlusion fallback, and errors-as-data. Embed it in your host (`listSpecs()` + `call()`) — see [AI_Tools.md](docs/AI_Tools.md). The demo also ships an MCP stdio mode, but it is a **debug backdoor** for developing KBrowser itself with an AI assistant, not a feature of the library.
 
 ---
 
@@ -249,7 +251,7 @@ The mode is fixed at startup via `KBrowser.initializeConfig(useOsr = ...)` and *
 
 ## Background Automation Pages (JVM Desktop)
 
-JCEF runs in OSR mode by default (zero-copy via shared memory) and does not depend on any window, so KBrowser has a single page-creation API with no "headed/headless" distinction:
+Desktop JCEF defaults to off-screen rendering. macOS uses local JCEF so browser automation can respond to native JavaScript dialogs. Other desktop platforms use remote OSR by default. The same page-creation API supports mounted and off-screen pages.
 
 - **Without viewport args**: the page mounts in the `KBWebView` Composable; size is determined by the Compose `modifier`.
 - **With viewport args** (e.g. 1280×720): the page is not attached to any UI and renders off-screen at a fixed size, for background automation.

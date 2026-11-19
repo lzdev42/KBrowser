@@ -31,39 +31,16 @@ KBrowser 的 AXTree 快照为每个 DOM 节点动态生成唯一的 CSS 选择�
 
 ## 遮挡检测（occludedBy）
 
-AXTree 快照会自动检测每个节点的中心点是否被其他元素覆盖，结果写入 `occludedBy` 字段。
+桌面快照可以为可交互节点输出中心点的遮挡信息。比如下面的按钮中心点被另一个 DOM 节点挡住。
 
-```json
-{
-  "refid": "r42",
-  "role": "button",
-  "text": "登录",
-  "selector": "#login-btn",
-  "occludedBy": "r88"
-}
+```yaml
+- role: "button"
+  refid: "r42"
+  text: "登录"
+  occludedBy: "backend:314"
 ```
 
-`occludedBy: "r88"` 表示：节点 r42 的中心点被 r88 覆盖，直接坐标点击会打到 r88 而不是 r42。
-
-**处理策略**：
-
-1. 找到 r88 是什么（通过 refid 在 AXTree 里查找）
-2. 判断 r88 的类型：广告弹窗 → 找关闭按钮点击；遮罩层 → 点击关闭或等待消失
-3. 处理完遮挡物后，再操作 r42
-
-或者直接绕过坐标使用 JS 模式：
-
-```kotlin
-// 不走物理坐标，直接通过选择器以 JS 方式操作，不受遮挡影响
-page.locator(node.selector).jsClick()
-page.locator(node.selector).jsFill("内容")
-```
-
-`occludedBy` 为 `null` 或字段不存在时，表示该节点可以直接物理坐标点击。
-
-**实现原理**：
-- JVM：`DOM.getNodeForLocation(viewportCx, viewportCy)` 返回最顶层节点的 backendNodeId，与自身比较（纯 CDP，无 JS）
-- Android/iOS：`document.elementFromPoint(clientX, clientY)` 返回最顶层元素，取其 `__kb_refid`
+遮挡标记可以是 ref，也可以是 `backend:<id>`。挡住按钮的容器未必在 YAML 里带 ref。处理时先找浮窗里的「关闭」或「取消」，再取快照。ref 点击在鼠标按下前重新检查命中点，发现遮挡时返回 `OperationResult.Failure`。页面布局可能变化，即使快照里没有遮挡字段，点击前也会按实时位置检查。
 
 ---
 
@@ -137,19 +114,12 @@ KBrowser 在 `refid` 和 `selector` (Locator) 上均提供了坐标模式与 JS 
 
 | 定位方式 | 操作方法 (坐标模式) | 操作方法 (JS 模式) | 特点与底层机制 |
 |---------|-------------------|------------------|--------------|
-| **refid** | `page.click(refid)`<br>`page.hover(refid)` | `page.jsClick(refid)`<br>`page.jsHover(refid)` | **基于快照缓存**。坐标模式直接读取缓存坐标发送 CDP 物理事件，速度最快。JS 模式则提取缓存选择器并执行 DOM 事件注入。适合快速一次性操作。 |
+| **refid** | `page.click(refid)`<br>`page.hover(refid)` | `page.jsClick(refid)`<br>`page.jsHover(refid)` | **从快照获取引用，操作时解析实时节点**。JVM 点击滚入后重新测量并预检遮挡。显式 JS 方法由宿主调用。 |
 | **selector**<br>(Locator) | `page.locator(sel).click()`<br>`page.locator(sel).fill(val)` | `page.locator(sel).jsClick()`<br>`page.locator(sel).jsFill(val)` | **动态延迟解析**。每次操作时重新在 DOM 树中定位该元素。坐标模式计算其实时物理坐标进行交互。JS 模式直接对解析出的 DOM 节点执行 JS。适合复合表单填充、多步流转等稳定性要求高的场景。 |
 
-### 模式选择指南
+### 如何选择
 
-1. **优先使用坐标模式（默认行为）**：
-   * 目标是模拟真实用户操作，以便通过防爬虫检测。
-   * 操作简单的按钮、链接且页面没有复杂的漂浮广告遮挡。
-2. **当遇到以下情况时，切换到 JS 模式（`js*` 系列函数）**：
-   * 目标元素被遮挡（例如被隐私策略弹窗、确认框覆盖）。
-   * 目标元素在视口之外（不需要调用 scroll 滚动，直接操作）。
-   * 需要快速填充大量表单（例如 `jsFill` 比普通物理 `type` 速度快数十倍）。
-   * 需要对处于非 input 状态的自定义组件设置值。
+Agent 从快照获取 ref，调用 `page.click(refid)` 或 `browser_act`。宿主已有稳定的 CSS、XPath、角色或标签时可以用 Locator。页面外元素可以先用 `scrollIntoView(refid)`，也可以直接发起 ref 点击，由点击流程尝试滚入。
 
 ---
 
@@ -180,10 +150,10 @@ A: 不会。`querySelector` 对结构路径的查找是 O(depth)，现代浏览�
 A: 如果 DOM 结构没变就有效。如果有新元素插入导致 nth-of-type 偏移，需要重新调用 `snapshot()` 获取新的选择器。
 
 **Q: fill 有效但 type 无效？**
-A: `fill` 通过 JS 直接设值，不需要坐标聚焦。`type` 需要先坐标点击聚焦再逐字符输入，如果元素被遮挡或坐标偏移会失败。遇到这种情况用 `fill` 即可。
+A: Agent 的 `fill` 设置输入框的值。Agent 的 `type` 先聚焦节点，再发送文本输入。两者产生的页面事件不同，可通过 `browser_get` 回读值。
 
 **Q: occludedBy 字段有什么用？**
-A: 标识哪个元素挡住了目标节点的中心点。`occludedBy: "r88"` 表示坐标点击会打到 r88 而非目标节点。此时需要先处理遮挡物（关闭弹窗/广告），或改用 `locator(selector).jsClick()` 绕过坐标。
+A: 它记录取快照时挡住节点中心点的元素。先处理遮挡，再重取快照。ref 点击会检查实际命中点。
 
 **Q: 多个元素有相同的 name 属性怎么办？**
 A: 不需要担心。选择器生成算法会验证唯一性，如果 `input[name="query"]` 匹配多个元素，会自动降级到结构路径，保证每个节点的 selector 只匹配自己。

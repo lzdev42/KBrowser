@@ -13,7 +13,7 @@ import java.util.HashMap
 import java.util.Random
 import java.util.WeakHashMap
 
-class KBCefHtmlSchemeHandlerFactory : CefSchemeHandlerFactory {
+internal class KBCefHtmlSchemeHandlerFactory : CefSchemeHandlerFactory {
     companion object {
         const val HTML_SCHEME_NAME = "kbhtml"
         private val LOADHTML_REQUEST_MAP = WeakHashMap<CefBrowser, MutableMap<String, String>>()
@@ -40,7 +40,7 @@ class KBCefHtmlSchemeHandlerFactory : CefSchemeHandlerFactory {
     }
 }
 
-class KBCefLoadHtmlResourceHandler(html: String) : CefResourceHandlerAdapter() {
+internal class KBCefLoadHtmlResourceHandler(html: String) : CefResourceHandlerAdapter() {
     private var stream: java.io.InputStream? = null
     private val bytes = html.toByteArray(Charsets.UTF_8)
 

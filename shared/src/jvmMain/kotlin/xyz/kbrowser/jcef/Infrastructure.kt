@@ -5,7 +5,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 /**
  * Ported from com.intellij.openapi.Disposable
  */
-interface Disposable {
+internal interface Disposable {
     fun dispose()
 }
 
@@ -13,7 +13,7 @@ interface Disposable {
  * Ported from com.intellij.openapi.util.Disposer
  * Handles parent-child disposal relationships.
  */
-object Disposer {
+internal object Disposer {
     private val childrenMap = mutableMapOf<Disposable, MutableList<Disposable>>()
 
     @Synchronized

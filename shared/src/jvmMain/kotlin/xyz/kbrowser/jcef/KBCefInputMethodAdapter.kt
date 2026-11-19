@@ -21,7 +21,7 @@ import java.text.CharacterIterator
  * 2. [InputMethodListener] — receives OS IME composition/commit events and forwards
  *    them to the CEF IME API.
  */
-class KBCefInputMethodAdapter(private val component: KBCefOsrComponent) : InputMethodRequests, InputMethodListener {
+internal class KBCefInputMethodAdapter(private val component: KBCefOsrComponent) : InputMethodRequests, InputMethodListener {
 
     companion object {
         /** Marker for an invalid range in CEF (from == to == -1). */

@@ -15,7 +15,7 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.JComponent
 
-abstract class KBCefBrowserBase protected constructor(builder: KBCefBrowserBuilder) : KBCefDisposable {
+internal abstract class KBCefBrowserBase protected constructor(builder: KBCefBrowserBuilder) : KBCefDisposable {
     companion object {
         const val KBCEFBROWSER_INSTANCE_PROP = "KBCefBrowser.instance"
         @JvmStatic
@@ -182,7 +182,8 @@ abstract class KBCefBrowserBase protected constructor(builder: KBCefBrowserBuild
         }, myCefBrowser)
     }
 
-    fun getCefBrowser(): CefBrowser = myCefBrowser
+    @JvmSynthetic
+    internal fun getCefBrowser(): CefBrowser = myCefBrowser
 
     fun createImmediately() {
         myCefBrowser.createImmediately()

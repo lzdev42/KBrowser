@@ -37,7 +37,7 @@ data class KBScreenshot(
  * Locks/unlocks user interaction (during automation).
  * When locked=true, an AWT interception layer covers the browser component and blocks user
  * mouse/keyboard input; automation (CDP) is unaffected.
- * JVM only; no-op on Android/iOS.
+ * The overlay is available on desktop OSR.
  */
 internal expect fun setInteractionLockedNative(webView: KBWebView, locked: Boolean)
 

@@ -78,3 +78,24 @@ tasks.register("exportMcpLaunch") {
         println("MCP launcher written to: $scriptPath")
     }
 }
+
+// Exercises the published SDK API directly in an off-screen browser.
+tasks.register<JavaExec>("verifyDesktopSdk") {
+    group = "verification"
+    description = "Run the off-screen JCEF SDK regression through KBPage"
+    mainClass.set("xyz.kbrowser.DesktopSdkSmokeKt")
+    classpath = sourceSets["test"].runtimeClasspath
+    jvmArgs(testJvmArgs)
+}
+
+
+// Native OSR configuration is fixed per JVM, so exercise the windowed mode separately.
+tasks.register<JavaExec>("verifyDesktopSdkWindowed") {
+    group = "verification"
+    description = "Run the JCEF SDK regression in a mounted native window"
+    mainClass.set("xyz.kbrowser.DesktopSdkSmokeKt")
+    classpath = sourceSets["test"].runtimeClasspath
+    jvmArgs(testJvmArgs)
+    args("--windowed")
+    mustRunAfter("verifyDesktopSdk")
+}

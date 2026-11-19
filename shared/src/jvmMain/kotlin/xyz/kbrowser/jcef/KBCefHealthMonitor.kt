@@ -5,7 +5,7 @@ import org.cef.handler.CefRequestHandler
 import org.cef.handler.CefRequestHandlerAdapter
 import javax.swing.SwingUtilities
 
-class KBCefHealthMonitor : CefRequestHandlerAdapter() {
+internal class KBCefHealthMonitor : CefRequestHandlerAdapter() {
     override fun onRenderProcessTerminated(
         browser: CefBrowser, 
         status: CefRequestHandler.TerminationStatus, 

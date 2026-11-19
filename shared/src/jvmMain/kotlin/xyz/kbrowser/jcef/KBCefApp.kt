@@ -8,7 +8,7 @@ import org.cef.SystemBootstrap
 import org.cef.handler.CefAppHandlerAdapter
 import java.util.concurrent.atomic.AtomicBoolean
 
-class KBCefApp private constructor(val config: JCefAppConfig, storageDir: String) : Disposable {
+internal class KBCefApp private constructor(config: JCefAppConfig, storageDir: String) : Disposable {
     private val myCefApp: CefApp
     private val myCefSettings: CefSettings
 
@@ -18,7 +18,8 @@ class KBCefApp private constructor(val config: JCefAppConfig, storageDir: String
 
         @Synchronized
         @Suppress("DEPRECATION")
-        fun getInstance(storageDir: String): KBCefApp {
+        @JvmSynthetic
+        internal fun getInstance(storageDir: String): KBCefApp {
             if (ourInstance == null) {
                 val config = try {
                     if (System.getProperty("jcef.forceDeviceScaleFactor") == null) {
@@ -40,7 +41,8 @@ class KBCefApp private constructor(val config: JCefAppConfig, storageDir: String
         }
 
         @Synchronized
-        fun getInstance(): KBCefApp {
+        @JvmSynthetic
+        internal fun getInstance(): KBCefApp {
             return ourInstance ?: throw IllegalStateException("KBCefApp is not initialized. Call getInstance(storageDir) first.")
         }
 
@@ -58,18 +60,12 @@ class KBCefApp private constructor(val config: JCefAppConfig, storageDir: String
         val useOsr = xyz.kbrowser.webview.KBrowser.useOsrMode
 
         try {
-            val isRemote = try {
-                val method = config.javaClass.getMethod("isRemoteEnabled")
-                method.invoke(config) as Boolean
-            } catch (e: Exception) {
-                // Older JCefAppConfig builds lack isRemoteEnabled; default to remote,
-                // which is the prerequisite for zero-copy OSR (SharedMemory + NativeRasterLoader)
-                true
-            }
-            // Remote mode (a separate JCEF process) is enabled only in OSR mode; IDEA
-            // does not enable it by default, but this library always runs OSR.
-            CefApp.setIsRemoteEnabled(useOsr)
-            println("[KBCefApp] Set CefApp.setIsRemoteEnabled to: $useOsr")
+            val mac = System.getProperty("os.name").startsWith("Mac", ignoreCase = true)
+            // macOS remote CEF falls back to AppKit alerts and cannot dismiss
+            // them safely through CDP. Local OSR supplies CefJSDialogCallback.
+            val remote = useOsr && (System.getProperty("kbrowser.jcef.remote")?.toBooleanStrict() ?: !mac)
+            CefApp.setIsRemoteEnabled(remote)
+            println("[KBCefApp] Set CefApp.setIsRemoteEnabled to: $remote")
         } catch (e: Throwable) {
             println("[KBCefApp] Failed to set remote mode: ${e.message}")
         }
@@ -187,7 +183,8 @@ class KBCefApp private constructor(val config: JCefAppConfig, storageDir: String
         System.out.flush()
     }
 
-    fun createClient(): KBCefClient {
+    @JvmSynthetic
+    internal fun createClient(): KBCefClient {
         return KBCefClient(myCefApp.createClient())
     }
 

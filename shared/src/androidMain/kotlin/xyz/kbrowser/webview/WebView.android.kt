@@ -571,14 +571,6 @@ internal actual suspend fun performHoverByCoordinates(
     }
 }
 
-internal actual suspend fun verifyElementAtCdp(
-    webView: KBWebView,
-    vx: Int,
-    vy: Int
-): String? {
-    return null
-}
-
 internal actual suspend fun performScrollByCoordinates(
     webView: KBWebView,
     x: Int,

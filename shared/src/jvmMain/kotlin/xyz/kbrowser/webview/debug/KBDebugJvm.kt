@@ -1,9 +1,21 @@
 package xyz.kbrowser.webview.debug
 
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
+import org.cef.CefApp
 import org.cef.browser.CefBrowser
 import org.cef.handler.CefRequestHandler
 import org.cef.handler.CefRequestHandlerAdapter
@@ -14,8 +26,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal class KBDebugJvm(
     private val cefBrowser: CefBrowser,
-    private val cefClient: KBCefClient
-) : KBDebug {
+    private val cefClient: KBCefClient,
+    private val pointerFeedback: (String) -> Unit
+) : KBDebug, CdpTransport, DialogAwarePointer {
 
     private val enabledFlag = AtomicBoolean(false)
     @Volatile private var devTools: org.cef.browser.CefDevToolsClient? = null
@@ -23,7 +36,15 @@ internal class KBDebugJvm(
 
     @Volatile private var lastInspectMs: Long = 0L
     @Volatile private var lastKnownUrl: String = ""
-    @Volatile private var pendingDialog: DialogInfo? = null
+    private val dialogs = MutableStateFlow<DialogInfo?>(null)
+    private var pendingDialog: DialogInfo?
+        get() = dialogs.value
+        set(value) { dialogs.value = value }
+    @Volatile private var pendingPointerRelease: String? = null
+    private val nativeResponse = MutableStateFlow<((Boolean, String) -> Unit)?>(null)
+    @Volatile private var hasNativeDialogHandler = false
+    private val usesRemoteMacDialogs =
+        System.getProperty("os.name").startsWith("Mac", ignoreCase = true) && CefApp.isRemoteEnabled()
 
     private val _events = MutableSharedFlow<DebugEvent>(
         replay = 500,
@@ -110,6 +131,8 @@ internal class KBDebugJvm(
         crashedRecently = false
         devTools = null
         pendingDialog = null
+        pendingPointerRelease = null
+        nativeResponse.value = null
         lastInspectMs = 0L
     }
 
@@ -150,23 +173,55 @@ internal class KBDebugJvm(
         return inspection
     }
 
+    internal fun captureNativeDialog(
+        type: DialogType,
+        message: String,
+        defaultPrompt: String?,
+        origin: String,
+        respond: (Boolean, String) -> Unit
+    ) {
+        nativeResponse.value = respond
+        val dialog = DialogInfo(type, message, defaultPrompt)
+        if (dialogs.compareAndSet(null, dialog)) {
+            _events.tryEmit(DebugEvent.Dialog(System.currentTimeMillis(), type, message, origin, defaultPrompt))
+        }
+    }
+
     override suspend fun respondDialog(accept: Boolean, promptText: String?): Boolean {
-        val dt = devTools
-        if (dt == null || dt.isClosed) return false
-        if (pendingDialog == null) return false
-        return withContext(Dispatchers.IO) {
-            try {
+        val dialog = pendingDialog ?: return false
+        val dt = devTools?.takeUnless { it.isClosed } ?: cefBrowser.devToolsClient ?: return false
+        val native = nativeResponse.value ?: if (hasNativeDialogHandler) {
+            withTimeoutOrNull(1_000) { nativeResponse.first { it != null } }
+        } else null
+        if (native == null && hasNativeDialogHandler && usesRemoteMacDialogs) {
+            // The Mac remote server presents an AppKit alert but this JBR does
+            // not forward a CefJSDialogCallback. Page.handleJavaScriptDialog
+            // crashes the server while AppKit dismisses that alert.
+            error("Automatic response is unavailable for a native dialog in macOS remote JCEF")
+        }
+        return try {
+            if (native != null) {
+                nativeResponse.compareAndSet(native, null)
+                withContext(Dispatchers.IO) { native(accept, promptText.orEmpty()) }
+            } else {
                 val params = buildJsonObject {
                     put("accept", accept)
                     if (promptText != null) put("promptText", promptText)
-                }.toString()
-                dt.executeDevToolsMethod("Page.handleJavaScriptDialog", params)
-                    .get(5, TimeUnit.SECONDS)
-                pendingDialog = null
-                true
-            } catch (_: Exception) {
-                false
+                }
+                val response = executeCdp("Page.handleJavaScriptDialog", params.toString()) ?: return false
+                if (response.contains("\"error\"")) return false
             }
+
+            dialogs.compareAndSet(dialog, null)
+            pendingPointerRelease?.let { release ->
+                pendingPointerRelease = null
+                if (pendingDialog == null && !dt.isClosed) dispatchPointer(release, null)
+            }
+            true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -242,6 +297,7 @@ internal class KBDebugJvm(
         }
     }
 
+    @JvmSynthetic
     override suspend fun executeCdp(method: String, params: String): String? {
         val dt = devTools?.takeUnless { it.isClosed } ?: cefBrowser.devToolsClient ?: return null
         if (dt.isClosed) return null
@@ -253,6 +309,43 @@ internal class KBDebugJvm(
             }
         }
     }
+
+    override suspend fun dispatchPointer(params: String, releaseAfterDialog: String?): Boolean = coroutineScope {
+        val dt = devTools?.takeUnless { it.isClosed } ?: cefBrowser.devToolsClient
+            ?: error("DevTools client is unavailable")
+        check(pendingDialog == null) { "Respond to the active JavaScript dialog before sending pointer input" }
+        val opened = async(start = CoroutineStart.UNDISPATCHED) { dialogs.first { it != null } }
+        val sent = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(15_000) {
+                suspendCancellableCoroutine<String?> { continuation ->
+                    dt.executeDevToolsMethod("Input.dispatchMouseEvent", params).whenComplete { value, error ->
+                        if (error != null) continuation.resumeWithException(error)
+                        else continuation.resume(value)
+                    }
+                }
+            }
+        }
+        try {
+            select {
+                opened.onAwait {
+                    pendingPointerRelease = releaseAfterDialog
+                    true
+                }
+                sent.onAwait { result ->
+                    if (pendingDialog != null) {
+                        pendingPointerRelease = releaseAfterDialog
+                        true
+                    } else {
+                        check(result != null && !result.contains("\"error\"")) { "Browser rejected pointer input" }
+                        false
+                    }
+                }
+            }
+        } finally {
+            opened.cancel()
+            sent.cancel()
+        }
+    }.also { pointerFeedback(params) }
 
     private fun handleCdpEvent(method: String, paramsJson: String) {
         when (method) {
@@ -415,6 +508,7 @@ internal class KBDebugJvm(
         val url = p["url"]?.jsonPrimitive?.content
         val defaultPrompt = p["defaultPrompt"]?.jsonPrimitive?.content
 
+        hasNativeDialogHandler = p["hasBrowserHandler"]?.jsonPrimitive?.booleanOrNull == true
         pendingDialog = DialogInfo(dialogType, message, defaultPrompt)
         _events.tryEmit(DebugEvent.Dialog(
             timestamp = System.currentTimeMillis(),

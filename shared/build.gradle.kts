@@ -10,7 +10,7 @@ plugins {
 }
 
 group = "io.github.lzdev42"
-val releaseVersion: String = project.findProperty("RELEASE_VERSION") as? String ?: "0.1.0"
+val releaseVersion: String = project.findProperty("RELEASE_VERSION") as? String ?: "0.2.0"
 version = releaseVersion
 
 mavenPublishing {

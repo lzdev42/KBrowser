@@ -150,12 +150,6 @@ internal expect suspend fun performHoverByCoordinates(
     popupSelector: String? = null
 )
 
-internal expect suspend fun verifyElementAtCdp(
-    webView: KBWebView,
-    vx: Int,
-    vy: Int
-): String?
-
 internal expect suspend fun performScrollByCoordinates(
     webView: KBWebView,
     x: Int,

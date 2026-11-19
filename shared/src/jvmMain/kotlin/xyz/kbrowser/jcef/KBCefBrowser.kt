@@ -17,7 +17,7 @@ import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.handler.CefLoadHandlerAdapter
 
-class KBCefBrowser(builder: KBCefBrowserBuilder) : KBCefBrowserBase(builder) {
+internal class KBCefBrowser(builder: KBCefBrowserBuilder) : KBCefBrowserBase(builder) {
 
     constructor() : this(KBCefBrowserBuilder())
     constructor(url: String) : this(KBCefBrowserBuilder().setUrl(url))
@@ -31,23 +31,18 @@ class KBCefBrowser(builder: KBCefBrowserBuilder) : KBCefBrowserBase(builder) {
      * visually with the outer JPanel.
      */
     private val myComponent: KBMyPanel = KBMyPanel()
+    internal val automationLayer = (myCefBrowser.uiComponent as? KBCefOsrComponent)?.let(::KBAutomationLayer)
 
     /** Last requested background color (ARGB), re-applied to each new document in non-OSR mode. */
     @Volatile
     private var myBackgroundColor: Color = Color.BLACK
 
-    /** Finds the inner OSR component (only present in OSR mode). */
-    private fun findOsrComponent(): KBCefOsrComponent? {
-        for (comp in myComponent.components) {
-            if (comp is KBCefOsrComponent) return comp
-        }
-        return null
-    }
+    private fun findOsrComponent() = myComponent.innerUiComp as? KBCefOsrComponent
 
     init {
         val uiComp = myCefBrowser.uiComponent
         myComponent.innerUiComp = uiComp
-        myComponent.add(uiComp, BorderLayout.CENTER)
+        myComponent.add(automationLayer ?: uiComp, BorderLayout.CENTER)
 
         // Set via myComponent so KBMyPanel's setBackground override propagates it to uiComp
         myComponent.background = Color.BLACK
@@ -161,6 +156,11 @@ class KBCefBrowser(builder: KBCefBrowserBuilder) : KBCefBrowserBase(builder) {
         override fun setBackground(bg: Color) {
             innerUiComp?.background = bg
             super.setBackground(bg)
+        }
+
+        override fun doLayout() {
+            super.doLayout()
+            automationLayer?.doLayout()
         }
 
         override fun getPreferredSize(): Dimension {

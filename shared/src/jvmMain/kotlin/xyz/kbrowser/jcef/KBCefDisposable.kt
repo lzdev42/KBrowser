@@ -1,5 +1,5 @@
 package xyz.kbrowser.jcef
 
-interface KBCefDisposable : Disposable {
+internal interface KBCefDisposable : Disposable {
     fun isDisposed(): Boolean
 }

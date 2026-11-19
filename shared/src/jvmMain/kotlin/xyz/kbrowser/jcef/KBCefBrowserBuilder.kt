@@ -2,7 +2,7 @@ package xyz.kbrowser.jcef
 
 import org.cef.browser.CefBrowser
 
-class KBCefBrowserBuilder {
+internal class KBCefBrowserBuilder {
     var myUrl: String = "about:blank"
     var myClient: KBCefClient? = null
     var myCefBrowser: CefBrowser? = null

@@ -98,7 +98,7 @@ internal fun AxTreeData.renderSnapshot(
             if (merged.isEmpty() || node.isControl()) return merged
         }
         if (role == "statictext" && name.isBlank()) return merged
-        val canAct = node.hasRef() && (node.isControl() || role in tableRoles || (role in contentRoles && name.isNotBlank()))
+        val canAct = node.hasRef() && (node.isControl() || "scrollable" in node.state || role in tableRoles || (role in contentRoles && name.isNotBlank()))
         if (options.interactive && !canAct) return merged
         if (role in wrappers && !canAct && name.isBlank() && merged.size <= 1) return merged
         if (options.compact && !canAct && name.isBlank() && node.state.isEmpty() && merged.isEmpty()) return merged

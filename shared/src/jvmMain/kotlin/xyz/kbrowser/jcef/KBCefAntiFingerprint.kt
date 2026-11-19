@@ -25,7 +25,7 @@ import java.util.concurrent.TimeUnit
  * never on the EDT. The native peer readiness is awaited internally via
  * [CefNativeReadyLatch] before touching the DevTools client.
  */
-object KBCefAntiFingerprint {
+internal object KBCefAntiFingerprint {
 
     private const val NATIVE_READY_TIMEOUT_SEC = 15L
     private const val CDP_CALL_TIMEOUT_SEC = 5L

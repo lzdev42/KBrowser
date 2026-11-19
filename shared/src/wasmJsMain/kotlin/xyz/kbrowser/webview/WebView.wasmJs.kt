@@ -289,12 +289,6 @@ internal actual suspend fun performHoverByCoordinates(
     popupSelector: String?
 ) {}
 
-internal actual suspend fun verifyElementAtCdp(
-    webView: KBWebView,
-    vx: Int,
-    vy: Int
-): String? = null
-
 internal actual suspend fun performScrollByCoordinates(
     webView: KBWebView,
     x: Int,

@@ -19,7 +19,7 @@ import org.cef.handler.CefNativeRenderHandler
  * Ported from IntelliJ IDEA's JBCefNativeOsrHandler.
  * Utilizes reflection to access JBR and SharedMemory features to prevent compile-time classpath issues.
  */
-class KBCefNativeOsrHandler(
+internal class KBCefNativeOsrHandler(
     component: JComponent,
     screenBoundsProvider: (JComponent) -> Rectangle
 ) : KBCefOsrHandler(component, screenBoundsProvider), CefNativeRenderHandler {
@@ -198,7 +198,8 @@ class KBCefNativeOsrHandler(
      * - CPU fallback path: copy the shared memory into a BufferedImage via [loadBuffered], then delegate to super.
      */
     override fun drawVolatileImage(vi: VolatileImage) {
-        val frame = myCurrentFrame ?: return
+        // Local JCEF supplies frames via onPaint, without a shared-memory frame.
+        val frame = myCurrentFrame ?: return super.drawVolatileImage(vi)
 
         synchronized(frame) {
             initReflection(frame.javaClass)

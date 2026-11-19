@@ -21,7 +21,7 @@ import javax.swing.SwingUtilities
 import javax.swing.Timer
 import kotlin.math.ceil
 
-open class KBCefOsrHandler(
+internal open class KBCefOsrHandler(
     private val component: JComponent,
     private val screenBoundsProvider: (JComponent) -> Rectangle
 ) : CefRenderHandler {

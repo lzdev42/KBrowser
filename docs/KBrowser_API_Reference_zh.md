@@ -104,9 +104,11 @@ fun main() {
 | `var backgroundColor: Color` | 网页背景色，默认黑色。JVM 上同时设置外层 Swing 容器与 CEF 渲染层底色；Android/iOS 空实现 |
 | `val debug: KBDebug` | CDP 调试 API（见 [调试 API](#9-调试-apikbdebug)） |
 | `var onNewWindowRequest: ((url: String) -> Unit)?` | 新标签页/新窗口请求回调；不设置时静默丢弃 |
-| `setInteractionLocked(locked: Boolean)` | 锁定/解锁用户交互。`true` 时覆盖 AWT 拦截层，阻止用户输入；自动化操作不受影响。渲染鼠标轨迹和点击动画。**仅 JVM 有效。** |
-| `updateMouseTrail(viewportX: Int, viewportY: Int)` | 更新鼠标轨迹位置。坐标自动化方法自动调用。**仅 JVM 有效。** |
+| `setInteractionLocked(locked: Boolean)` | 桌面 OSR 自动化覆盖层。锁定时显示动态边光及「停止任务」「接管控制」，拦截网页上的用户输入，CDP 继续执行。 |
+| `updateMouseTrail(viewportX: Int, viewportY: Int)` | 给锁定层补发指针位置，坐标以浏览器视口 CSS 像素为单位。ref 和坐标指针操作会自动反馈。 |
 | `var onFileDialogRequest: ((request: KBFileDialogRequest, callback: KBFileDialogCallback) -> Unit)?` | 文件对话框回调。设置后由调用方处理文件选择；不设置时静默取消。 |
+
+桌面 OSR 中，导入 `xyz.kbrowser.webview.setInteractionLocked` 后可调用 `page.setInteractionLocked(true, onStop = { … }, onTakeover = { … })`。「停止任务」只触发 `onStop`，「接管控制」只触发 `onTakeover`。回调可挂起，成功返回后解锁，失败则保持锁定并可重试。未提供停止回调时，「停止任务」禁用。非 OSR 和移动端没有这个覆盖层。 传入 `text = AutomationOverlayText(...)` 可以自定义状态、按钮、处理中、失败和禁用提示文案。调用方提供翻译，可直接传入自己的资源字符串。
 
 ### Composable 用法示例
 
@@ -139,7 +141,11 @@ fun BrowserScreen() {
 
 ## 3. KBPage — 自动化控制层
 
-`KBPage` 是基于协程的 `KBWebView` 自动化封装。所有 `suspend` 方法内部通过 `withContext(Dispatchers.Main)` 切换到主线程，可在任意协程上下文中安全调用。通过 `KBrowser.newPage()` 创建。
+**启用遥控或桌面自动化**：先给应用 JVM 配置带 JCEF 的 JBR 和 [JVM 参数](Desktop_Automation.md#configure-the-application-jvm)，再初始化引擎并创建 `KBPage`。普通操作直接用 `KBPage`。需要诊断或原生对话框时先调用 `page.debug.enable()`。`-Dkbrowser.jcef.remote=true` 只选择 OSR 的进程模式。带「停止任务」和「接管控制」的界面通过挂载的 OSR 页面和 `setInteractionLocked` 启用。
+
+`KBPage` 是通过 `KBrowser.newPage()` 创建的桌面 JVM 自动化入口。移动端使用 [KBWebView](#2-kbwebview--ui-组件层) 显示和承载网页。
+
+使用带 JCEF 的 JBR 运行 `./gradlew :desktopApp:verifyDesktopSdk :desktopApp:verifyDesktopSdkWindowed` 可分别验收 OSR 和非 OSR。非 OSR 测试需要可用的桌面并会打开一个测试窗口。JVM 上的只读属性 `JvmWebView.isOSR` 返回浏览器实际是否离屏，包含启动时回退后的结果。远程 JCEF 是进程模式开关，当前仅在 OSR 配置中可启用。Demo 的 MCP server 仅用于 AI 测试 Demo。
 
 ### 属性
 
@@ -147,17 +153,21 @@ fun BrowserScreen() {
 |------|------|------|
 | `uuid` | `String` | 创建时自动生成的唯一 ID |
 | `webView` | `KBWebView` | 底层 WebView 实例 |
+| `backgroundColor` | `Color` | 页面背景色，可读写 |
 | `debug` | `KBDebug` | CDP 调试 API，代理到底层 WebView（见 [调试 API](#9-调试-apikbdebug)） |
 
 ### 状态流
 
-与 `KBWebView` 相同，直接代理：`currentUrl`、`currentTitle`、`loadingState`、`progress`。
+通过 `page.webView` 读取 `currentUrl`、`currentTitle`、`loadingState` 和 `progress`。
 
 ### 导航
 
 | 方法 | 说明 |
 |------|------|
 | `suspend loadUrl(url: String)` | 加载 URL，挂起直到 `onPageFinished`；取消时自动 `stopLoading()` |
+| `suspend reload()` | 重新加载并等待主文档完成。重新获取快照后再使用 ref |
+| `suspend goBack(timeoutMs: Long = 15_000)` | 后退并等待页面完成, 超时或无历史记录时抛出异常 |
+| `suspend waitFor(text, textGone, urlPattern, timeoutMs = 10_000, selector = null, state = "visible")` | 同时等待给定条件。CSS 元素状态可用 `visible`、`hidden`、`attached` 和 `detached`。至少提供一项条件, 超时抛出异常 |
 | `suspend evaluateJavascript(script: String): String` | 执行 JS，返回结果字符串 |
 | `suspend clearCacheAndCookies()` | 清除缓存与 Cookie |
 | `suspend screenshot(): ByteArray?` | CDP 截图，返回 CSS 像素大小的 PNG 字节 |
@@ -167,68 +177,65 @@ fun BrowserScreen() {
 
 | 方法 | 说明 |
 |------|------|
-| `setInteractionLocked(locked: Boolean)` | 锁定/解锁用户交互。仅 JVM 有效。 |
-| `updateMouseTrail(viewportX: Int, viewportY: Int)` | 更新鼠标轨迹位置。坐标方法自动调用。 |
+| `setInteractionLocked(locked: Boolean)` | 桌面 OSR 自动化覆盖层。锁定时显示动态边光及「停止任务」「接管控制」，拦截网页上的用户输入，CDP 继续执行。 |
+| `updateMouseTrail(viewportX: Int, viewportY: Int)` | 给锁定层补发指针位置，坐标以浏览器视口 CSS 像素为单位。ref 和坐标指针操作会自动反馈。 |
 
-### AXTree 语义树
+### 快照与实时读取
 
-| 方法 | 说明 |
-|------|------|
-| `suspend snapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): SnapshotResult` | 返回 `SnapshotResult`，包含 YAML 字符串和原始 `AxTreeData`，两者来自同一次 fetch，refid 一致。这是获取 AX 树的公开入口（`getRawAxTree()` 已内部化）。 |
-| `AxTreeData.getCleanedAxTree(): AxTreeData` | 扩展：**过滤出当前视口内的节点**（`centerX ∈ [scrollX, scrollX + innerWidth]` 且 `centerY ∈ [scrollY, scrollY + innerHeight]`），并重新统计 `totalElements/visibleElements/hiddenElements`。与 `toYamlSnapshot(SnapshotMode.VIEWPORT)` 使用相同的视口范围判定。 |
-| `AxTreeData.toYamlSnapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): String` | 转换为 KBrowser YAML Snapshot 格式（标准 YAML 结构）。 |
+| 方法 | 返回与用法 |
+|---|---|
+| `suspend snapshot(mode: SnapshotMode = SnapshotMode.VIEWPORT): SnapshotResult` | 返回 `yaml: String` 和 `rawTree: AxTreeData`, 两者来自同一次采集 |
+| `suspend snapshot(mode: SnapshotMode, options: SnapshotOptions): SnapshotResult` | 使用下列可组合选项生成 YAML。选项只影响输出, 原始数据仍是同一次采集的树 |
+| `suspend readElement(refid: String, attribute: String? = null): JsonObject` | 从实时 DOM 读取已给出 ref 的节点。字段见下文 |
+| `AxTreeData.getCleanedAxTree(): AxTreeData` | 为调试叠层过滤矩形与视口相交的可见节点，并重算计数 |
+| `AxTreeData.toYamlSnapshot(mode, options)` | 在已有原始树上序列化。CSS 子树需要调用 `KBPage.snapshot` |
 
-扩展函数是纯 Kotlin 计算，在调用方协程上下文执行，不切换线程。
+`VIEWPORT` 保留与视口相交的节点及语义上下文。`CLEAN` 允许视口外的节点。两个模式都执行语义整理，并只给可操作节点和部分语义节点输出 ref。
 
-#### SnapshotMode 枚举
+| `SnapshotOptions` 字段 | 默认值 | 作用 |
+|---|---|---|
+| `compact` | `true` | 省略空分支 |
+| `interactive` | `false` | 保留带 ref 的节点，包括可滚动容器及部分标题和表格节点 |
+| `depth` | `null` | 最大输出深度，根节点为 0 |
+| `selector` | `null` | 在 JVM CDP 中解析首个 CSS 匹配并限制到该子树 |
+| `urls` | `false` | 输出可用的 `href` |
+| `maxCharacters` | `null` | 预算不足时省略完整节点，并加 `truncated: true` |
+
+YAML 顶层包含 `url`、`innerWidth`、`innerHeight`、`scrollX`、`scrollY` 和 `nodes`。`CLEAN` 还包含文档宽高。节点可以包含 `role`、`refid`、`text`、AX 状态字段、`hint`、`occludedBy` 和 `children`。YAML 里的状态值以字符串输出，例如 `checked: "true"`。`occludedBy` 描述取样时中心点的遮挡，引用可能是未输出的 ref 或 `backend:<id>`。点击前会再次做实时命中检查。
+
+`readElement` 返回 `tag`、`text`、`value`、`checked`、`disabled`、`attribute` 和 `rect`。`value`、`checked` 和 `attribute` 可以为 `null`。`checked` 也可以是原生布尔值或 ARIA 状态字符串。`rect` 是 CSS 视口坐标的 `x`、`y`、`width` 和 `height`。
 
 ```kotlin
-enum class SnapshotMode {
-    VIEWPORT,  // 视口内紧凑序列化，适合 AI 消费
-    CLEAN      // 全页面紧凑序列化，去除噪音但保留所有节点（含视口外）
-}
-```
-
-| 模式 | 视口外节点 | StaticText / 伪元素 | 空容器 | 适用场景 |
-|------|----------|-------------------|--------|---------|
-| `VIEWPORT` | 过滤 | 过滤 | 过滤 | AI 消费，token 最少 |
-| `CLEAN` | 保留 | 过滤 | 过滤 | 需要完整页面结构但去除冗余 |
-
-#### SnapshotResult 数据类
-
-```kotlin
-data class SnapshotResult(
-    val yaml: String,       // KBrowser YAML Snapshot 字符串，给 AI 使用
-    val rawTree: AxTreeData // 同一次 fetch 的完整原始数据，refid 与 yaml 一致
+val result = page.snapshot(
+    SnapshotMode.CLEAN,
+    SnapshotOptions(interactive = true, selector = "#checkout")
 )
+println(result.yaml)
+val ref = result.rawTree.nodes.single { !it.ignored && it.role == "button" && it.text == "结算" }.refid
+println(page.readElement(ref))
+val click = page.click(ref)
+println(click)
 ```
 
-> `yaml` 和 `rawTree` 来自同一次抓取，refid 一致。两次 `snapshot()` 之间 refid 可能变化，不要混用不同次数抓取的数据。
+### 基于 ref 的交互
 
-#### 使用示例
+先调用 `snapshot()`，再使用当前页面输出的 ref。新文档使用新 ref。失效且有歧义的 ref 会抛出 `ElementNotFoundException`。
+
+| 方法 | 返回与用法 |
+|---|---|
+| `suspend click(refid: String): OperationResult` | JVM 在操作时解析当前节点，滚入后测量，遮挡检查通过再派发 CDP 输入。派发成功后可以读取页面状态确认业务结果 |
+| `suspend hover(refid: String)` | 对实时位置悬停 |
+| `suspend scroll(refid: String, deltaX: Int, deltaY: Int): OperationResult` | 直接滚指定元素，返回实际 `dx/dy`。到边界会返回成功并标记 `unchanged` |
+| `suspend scrollPage(deltaX: Int, deltaY: Int): OperationResult` | 只滚整页，返回实际 `dx/dy` |
+| `suspend scrollIntoView(refid: String): OperationResult` | 将元素滚入视口，成功时 `detail` 包含滚动后的矩形 JSON |
+| `suspend drag(startRefid: String, endRefid: String): OperationResult` | 检查两端后按住鼠标拖动并释放。派发成功通常返回 `Acknowledged` |
 
 ```kotlin
-// 获取 AI 消费用的视口内 YAML，同时保留原始数据
-val result = page.snapshot(SnapshotMode.VIEWPORT)
-val yaml = result.yaml          // 给 AI
-val rawTree = result.rawTree    // 原始数据，用于后续处理
-
-// 获取完整页面 YAML（包含视口外节点）
-val fullResult = page.snapshot(SnapshotMode.CLEAN)
+page.scrollPage(deltaX = 0, deltaY = 500)
+page.scroll(popupRef, deltaX = 0, deltaY = 160)
+page.scroll(listRef, deltaX = 0, deltaY = 800)
+val intoView = page.scrollIntoView(footerRef)
 ```
-
-### 交互（基于 refid）
-
-调用前需先执行 `snapshot()` 填充节点缓存。若 refid 不存在则抛出 `ElementNotFoundException`。
-
-#### 坐标模式（物理事件）
-
-| 方法 | 说明 |
-|------|------|
-| `suspend click(refid: String): OperationResult` | 物理点击元素坐标。操作后通过 `elementFromPoint` 验证是否命中目标。 |
-| `suspend hover(refid: String)` | 物理悬停元素坐标 |
-| `suspend scroll(refid: String, deltaX: Int, deltaY: Int): OperationResult` | 物理滚动元素坐标。通过 `scrollTop` 前后对比验证。 |
-| `suspend drag(startRefid: String, endRefid: String)` | 物理拖拽 |
 
 #### JS 模式（DOM 事件模拟）
 
@@ -243,9 +250,9 @@ val fullResult = page.snapshot(SnapshotMode.CLEAN)
 
 | 方法 | 说明 |
 |------|------|
-| `suspend clickByCoordinates(x: Int, y: Int): OperationResult` | CDP `Input.dispatchMouseEvent`。操作后验证坐标处是否存在元素。 |
+| `suspend clickByCoordinates(x: Int, y: Int): OperationResult` | 派发坐标点击，返回 `Acknowledged`。 |
 | `suspend hoverByCoordinates(x: Int, y: Int)` | CDP 悬停 |
-| `suspend scrollByCoordinates(x: Int, y: Int, deltaX: Int, deltaY: Int): OperationResult` | CDP 滚轮。验证滚动位置是否变化。 |
+| `suspend scrollByCoordinates(x: Int, y: Int, deltaX: Int, deltaY: Int): OperationResult` | 在指定坐标发送滚轮，返回 `Acknowledged`。 |
 | `suspend dragByCoordinates(startX: Int, startY: Int, endX: Int, endY: Int)` | CDP 拖拽 |
 
 ### 键盘
@@ -255,7 +262,7 @@ val fullResult = page.snapshot(SnapshotMode.CLEAN)
 | `suspend press(key: KeyboardKey)` | 按下并释放单个按键 |
 | `suspend pressKeyCombination(modifier: KeyboardKey, key: KeyboardKey)` | 组合键 |
 | `suspend typeChar(char: Char)` | 键入单个字符 |
-| `suspend type(text: String)` | 逐字符键入，30~150ms 随机延迟。不管理焦点，调用方需确保目标已聚焦。 |
+| `suspend type(text: String)` | 向已聚焦的目标逐字符发送输入。 |
 
 ### 文件上传
 
@@ -294,9 +301,9 @@ val fullResult = page.snapshot(SnapshotMode.CLEAN)
 
 | 方法 | 说明 |
 |------|------|
-| `suspend click(): OperationResult` | 物理点击元素中心。返回验证结果。 |
+| `suspend click(): OperationResult` | 物理点击元素中心，返回派发结果。 |
 | `suspend hover()` | 物理悬停 |
-| `suspend scroll(deltaX, deltaY): OperationResult` | 物理滚动。返回验证结果。 |
+| `suspend scroll(deltaX, deltaY): OperationResult` | 在定位元素的坐标处发送滚轮，返回派发结果。 |
 | `suspend fill(value: String): OperationResult` | 点击聚焦 → 等待 100ms → JS 设值并触发事件。验证 `el.value` 是否匹配。 |
 | `suspend type(text: String): OperationResult` | 点击聚焦 → Ctrl+A → Delete → 逐字符物理输入。验证 `el.value` 是否匹配。 |
 | `suspend focus()` | 点击聚焦 |
@@ -341,79 +348,24 @@ val fullResult = page.snapshot(SnapshotMode.CLEAN)
 
 ---
 
-## 5. 操作验证
+## 5. 操作结果
 
-交互方法（`click`、`fill`、`type`、`scroll`）返回 `OperationResult`，程序化验证操作是否成功。调用方（尤其是 AI Agent）无需重新获取完整页面快照即可检测失败。
-
-> **反检测安全**：所有验证手段均为只读 JS API（`elementFromPoint`、`el.value`、`scrollTop`），零检测风险。
-
-### OperationResult
+| 类型 | 字段 | 含义 |
+|---|---|---|
+| `OperationResult.Success` | `action`、`verified`、`detail` | `success=true`。ref 点击的验证只覆盖按下前的目标命中，业务结果可用 `readElement` 或 `debug.inspect()` 确认。出现原生弹窗时会返回 `verified=false`，可通过 `debug.respondDialog` 应答 |
+| `OperationResult.Failure` | `action`、`reason`、`recoverable` | `success=false`，例如 `click intercepted by div#overlay` |
+| `OperationResult.Acknowledged` | `success=true` | 操作已派发，未验证命中或效果。坐标点击、坐标滚轮及通常的 ref 拖拽使用此返回值 |
 
 ```kotlin
-sealed class OperationResult {
-    abstract val success: Boolean
-
-    data class Success(
-        val action: String,       // "click", "fill", "type", "scroll"
-        val verified: Boolean,    // true = 已程序化验证; false = 事件已发送但未确认身份
-        val detail: String = ""   // 如 "hit #submitBtn", "value='hello'", "scrollTop: 0 → 150"
-    ) : OperationResult()
-
-    data class Failure(
-        val action: String,
-        val reason: String,       // 如 "hit #overlay, expected #submitBtn (occluded?)"
-        val recoverable: Boolean = true
-    ) : OperationResult()
-
-    data object Acknowledged : OperationResult()  // 已发送但无法验证（如 hover）
+val result = page.click(ref)
+when (result) {
+    is OperationResult.Failure -> println(result.reason)
+    is OperationResult.Success -> println(result.detail)
+    OperationResult.Acknowledged -> println("已派发")
 }
 ```
 
-### 验证策略
-
-| 操作 | 策略 | 说明 |
-|------|------|------|
-| **click**（带 refid） | `document.elementFromPoint()` 匹配目标 `id`/`tagName`，向上遍历 DOM 树 | 可检测遮挡物（弹窗/banner） |
-| **clickByCoordinates** | `elementFromPoint()` 确认坐标处存在元素 | 无目标信息时不做身份检查 |
-| **fill / type** | 读回 `el.value`（或 contenteditable 的 `el.innerText`）与期望值对比 | 检测静默输入失败 |
-| **scroll** | 对比前后 `scrollTop`（或 `window.scrollY`） | 检测无效滚动 |
-
-### 用法示例
-
-```kotlin
-// 检查结果
-val result = page.click("r12")
-if (!result.success) {
-    println("点击失败: $result")
-    // AI 可决策：关闭遮挡物后重试，或改用 jsClick
-}
-
-// 忽略结果（同样有效）
-page.click("r12")
-locator.fill("hello")
-
-// 遮挡检测
-val result = page.click("r15")
-if (result is OperationResult.Failure) {
-    println(result.reason)  // "hit #cookie-banner, expected #submitBtn (occluded?)"
-    // 关闭 banner，重新 snapshot，重试
-}
-
-// 填充验证
-val fillResult = locator.fill("user@email.com")
-if (fillResult is OperationResult.Success && fillResult.verified) {
-    println("已确认: ${fillResult.detail}")  // "value='user@email.com'"
-}
-```
-
-### 返回 OperationResult 的方法
-
-| 类 | 方法 |
-|----|------|
-| `KBPage` | `click(refid)`, `scroll(refid, dx, dy)`, `clickByCoordinates(x, y)`, `scrollByCoordinates(x, y, dx, dy)` |
-| `KBLocator` | `click()`, `scroll(dx, dy)`, `fill(value)`, `type(text)`, `jsFill(value)`, `jsType(text)` |
-
-无法验证的方法（`hover`、`drag`、键盘事件）保持原有 `Unit` 返回类型。
+滚动结果的 `detail` 例如 `scrolled dx=0.0 dy=160.0`。到边界或目标不能滚动时使用 `unchanged dx=0.0 dy=0.0`。原生对话框可通过 `page.debug.enable()` 启用捕获，再用 `page.debug.inspect().activeDialog` 查询并应答。macOS 桌面默认走本地离屏 JCEF，显式切回远程模式时原生对话框自动应答受限。
 
 ---
 
@@ -431,7 +383,7 @@ data class AxNode(
     val id: String,             // DOM id 属性
     val className: String,      // CSS class
     val text: String,           // 节点文本内容
-    val isVisible: Boolean,     // 是否在视口中可见
+    val isVisible: Boolean,     // 抓取时有可用的可见矩形
     val x: Int,                 // 左上角 X（CSS 文档像素）
     val y: Int,                 // 左上角 Y（CSS 文档像素）
     val width: Int,             // 宽度
@@ -442,14 +394,20 @@ data class AxNode(
     val attributes: Map<String, String>,
     val iframeSrc: String?,
     val selector: String,       // 动态生成的唯一 CSS 选择器，每次 snapshot() 重新生成
-    val occludedBy: String?,    // 遮挡该节点中心点的元素 refid，无遮挡时为 null
-    val nodeId: String,         // CDP AX 节点 ID（来自 Accessibility.getFullAXTree 的 nodeId 字段），
-                                // 用于通过 childIds 构建真实 DOM 层级关系；JS 注入路径下等于 refid
-    val childIds: List<String>  // CDP AX 子节点 ID 列表，引用其他节点的 nodeId。
-                                // 绝对定位元素（下拉菜单、弹窗等）的视觉坐标不在 DOM 父节点内，
-                                // 坐标包含关系会错误分配父节点，childIds 提供正确的层级信息
+    val occludedBy: String?,    // 采集时的中心点遮挡标识，可能是 ref 或 backend:<id>
+    val nodeId: String,
+    val childIds: List<String>,
+    val backendNodeId: Long?,
+    val documentBackendNodeId: Long?,
+    val documentLoaderId: String?,
+    val ignored: Boolean,
+    val state: Map<String, String>,
+    val hint: String?
 )
 ```
+
+`childIds` 使用原始树中节点的 `refid`，`nodeId` 是浏览器的 AX ID。`state` 包含采集到的 AX 状态和滚动等提示。原始节点可能被 YAML 过滤。
+
 
 ### AxTreeData
 
@@ -476,7 +434,7 @@ data class AxTreeData(
 ```kotlin
 enum class SnapshotMode {
     VIEWPORT,  // 视口内紧凑序列化，适合 AI 消费
-    CLEAN      // 全页面紧凑序列化，去除噪音但保留所有节点（含视口外）
+    CLEAN      // 全页面紧凑序列化，清洗语义树并允许视口外节点
 }
 ```
 
@@ -615,7 +573,6 @@ interface KBDebug {
     suspend fun respondDialog(accept: Boolean, promptText: String? = null): Boolean
     suspend fun snapshot(): DebugSnapshot
     suspend fun getResponseBody(requestId: String): String?
-    suspend fun executeCdp(method: String, params: String): String?
 }
 ```
 
@@ -628,7 +585,6 @@ interface KBDebug {
 | `respondDialog(accept, promptText?)` | 响应当前 JS 弹框（alert/confirm/prompt）。有弹框且已处理返回 `true`。 |
 | `snapshot()` | 获取页面健康快照：JS 堆内存、DOM 节点数、错误计数、崩溃状态。用于周期性监控（操作后查询用 `inspect()`）。 |
 | `getResponseBody(requestId)` | 按 `requestId`（来自 `PageInspection.requests`）获取网络响应体。CDP 内部有缓存淘汰，请求完成后尽快调用。 |
-| `executeCdp(method, params)` | 原始 CDP 逃生舱口。如 `executeCdp("Runtime.evaluate", """{"expression":"1+1"}""")`。 |
 
 ### PageInspection
 

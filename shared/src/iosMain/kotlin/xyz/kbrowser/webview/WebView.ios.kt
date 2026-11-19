@@ -657,14 +657,6 @@ internal actual suspend fun performHoverByCoordinates(
     webView.evaluateJavascript(js, null)
 }
 
-internal actual suspend fun verifyElementAtCdp(
-    webView: KBWebView,
-    vx: Int,
-    vy: Int
-): String? {
-    return null
-}
-
 internal actual suspend fun performScrollByCoordinates(
     webView: KBWebView,
     x: Int,

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "KBrowser",
+  "description": "Kotlin Multiplatform WebView and JCEF desktop browser automation SDK.",
+  "folders": ["docs"],
+  "excludeFiles": ["KBrowser_Architecture_Design.md", "KBrowser_Architecture_Design_zh.md"],
+  "rules": [
+    "For desktop automation, start with Desktop_Automation.md. Use JetBrains Runtime with JCEF and put the required JVM arguments on the application JVM.",
+    "Initialize KBrowser before creating a KBPage. Use KBrowser.newPage and KBPage for browser actions, and use page.debug.enable for diagnostics and native JavaScript dialog handling.",
+    "The kbrowser.jcef.remote property changes the JCEF OSR process mode. SDK automation is in-process and does not require a remote debugging port or the Demo MCP server.",
+    "For the automation overlay, mount page.webView in KBWebView with OSR. Supply AutomationOverlayText from the host and use independent onStop and onTakeover callbacks."
+  ]
+}

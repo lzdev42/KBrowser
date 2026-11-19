@@ -5,7 +5,7 @@ import java.awt.GraphicsEnvironment
 import java.awt.Rectangle
 import javax.swing.JComponent
 
-interface KBCefOSRHandlerFactory {
+internal interface KBCefOSRHandlerFactory {
     
     fun createComponent(isMouseWheelEventEnabled: Boolean): JComponent {
         return KBCefOsrComponent()

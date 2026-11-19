@@ -9,6 +9,7 @@ import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.cef.network.CefCookieManager
+import org.cef.CefApp
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.browser.CefMessageRouter
@@ -28,6 +29,7 @@ import org.cef.network.CefRequest
 import xyz.kbrowser.jcef.*
 import xyz.kbrowser.webview.debug.KBDebug
 import xyz.kbrowser.webview.debug.KBDebugJvm
+import xyz.kbrowser.webview.debug.DialogType
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -55,7 +57,7 @@ private val profileContextMap = java.util.concurrent.ConcurrentHashMap<String, o
  * permanently falls back to non-OSR for its lifetime. Transparent to callers,
  * no configuration exposed.
  */
-object OsrMode {
+private object OsrMode {
     @Volatile private var state: State = State.UNKNOWN
 
     private enum class State { UNKNOWN, OSR_OK, FALLBACK }
@@ -72,7 +74,7 @@ object OsrMode {
     }
 }
 
-class JvmWebView(
+class JvmWebView internal constructor(
     initialUrl: String?,
     profile: KBProfile? = null,
     private val viewportWidth: Int? = null,
@@ -98,12 +100,16 @@ class JvmWebView(
         if (ready) op()
     }
 
-    val browser: KBCefBrowser
+    @get:JvmSynthetic
+    internal val browser: KBCefBrowser
 
     internal val cefBrowser: CefBrowser
         get() = browser.getCefBrowser()
 
     override val currentUrl = MutableStateFlow<String?>(initialUrl ?: "about:blank")
+    /** Actual render mode of the CEF browser, including any startup fallback. */
+    val isOSR: Boolean get() = cefBrowser.isWindowless
+
     override val currentTitle = MutableStateFlow<String?>(null)
     override val loadingState = MutableStateFlow<LoadingState>(LoadingState.Initializing)
     override val progress = MutableStateFlow(0f)
@@ -123,7 +129,8 @@ class JvmWebView(
             browser.setBrowserBackgroundColor(awtColor)
         }
 
-    override val debug: KBDebug by lazy { KBDebugJvm(cefBrowser, browser.myCefClient) }
+    private val cefDebug by lazy { KBDebugJvm(cefBrowser, browser.myCefClient, ::showPointerFeedback) }
+    override val debug: KBDebug get() = cefDebug
 
     private var webViewClient: KBWebViewClient? = null
     private var webChromeClient: KBWebChromeClient? = null
@@ -338,11 +345,9 @@ class JvmWebView(
             }
         }, cefBrowser)
 
-        // Both interception paths are registered: CefJSDialogHandler is the canonical way
-        // to block native dialogs (return true), CDP is the fallback for JBR Remote mode
-        // where the handler does not always fire
         setupNativeJsDialogHandling()
-        setupCdpDialogHandling()
+        // Remote JBR may not forward CefJSDialogHandler to the Java process.
+        if (CefApp.isRemoteEnabled()) setupCdpDialogHandling()
 
         browser.myCefClient.addPermissionHandler(object : CefPermissionHandler {
             override fun onRequestMediaAccessPermission(
@@ -503,126 +508,59 @@ class JvmWebView(
         })
     }
 
-    private var lockPanel: javax.swing.JPanel? = null
-    private val trailPoints = java.util.concurrent.CopyOnWriteArrayList<java.awt.Point>()
-    private val MAX_TRAIL = 30
+    private fun triggerClickAnimation(viewportX: Int, viewportY: Int) =
+        showPointerFeedback(viewportX.toDouble(), viewportY.toDouble(), pressed = true)
 
-    private data class ClickRipple(val x: Int, val y: Int, val startMs: Long)
-    private val clickRipples = java.util.concurrent.CopyOnWriteArrayList<ClickRipple>()
-    private val RIPPLE_DURATION_MS = 500L
+    private fun updateMouseTrail(viewportX: Int, viewportY: Int) =
+        showPointerFeedback(viewportX.toDouble(), viewportY.toDouble(), pressed = false)
+
+    private fun showPointerFeedback(params: String) {
+        if (browser.automationLayer?.isLocked != true) return
+        val event = Json.parseToJsonElement(params).jsonObject
+        val type = event["type"]?.jsonPrimitive?.content
+        if (type != "mouseMoved" && type != "mousePressed") return
+        val x = event["x"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return
+        val y = event["y"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return
+        showPointerFeedback(x, y, pressed = type == "mousePressed")
+    }
+
+    private fun showPointerFeedback(x: Double, y: Double, pressed: Boolean) {
+        val layer = browser.automationLayer ?: return
+        if (!layer.isLocked || isDestroyed.get()) return
+        SwingUtilities.invokeLater { layer.pointer(x, y, pressed) }
+    }
+
+    /** Locks the mounted desktop OSR view while CDP automation continues. */
+    @JvmSynthetic
+    internal fun setInteractionLocked(locked: Boolean) = setInteractionLocked(locked, onTakeover = null)
 
     /**
-     * Shows the click ripple animation as visual feedback for automated actions.
-     * Rendered whether or not interaction is locked.
-     * Coordinates are viewport coordinates (CSS pixels).
+     * Waits for [onTakeover] before handing input to the user. The callback starts on
+     * the Swing EDT and can suspend while the host stops its automation.
      */
-    fun triggerClickAnimation(viewportX: Int, viewportY: Int) {
-        val panel = lockPanel ?: return
-        clickRipples.add(ClickRipple(viewportX, viewportY, System.currentTimeMillis()))
-        val timer = javax.swing.Timer(16) { _ ->
-            val now = System.currentTimeMillis()
-            clickRipples.removeAll { now - it.startMs > RIPPLE_DURATION_MS }
-            panel.repaint()
+    @JvmSynthetic
+    internal fun setInteractionLocked(locked: Boolean, onTakeover: (suspend () -> Unit)?) =
+        setInteractionLocked(locked, onStop = null, onTakeover = onTakeover)
+
+    /** Runs the selected host callback before releasing the browser input lock. */
+    @JvmSynthetic
+    internal fun setInteractionLocked(locked: Boolean, onStop: (suspend () -> Unit)?, onTakeover: (suspend () -> Unit)?) =
+        setInteractionLocked(locked, AutomationOverlayText(), onStop, onTakeover)
+
+    @JvmSynthetic
+    internal fun setInteractionLocked(
+        locked: Boolean,
+        text: AutomationOverlayText,
+        onStop: (suspend () -> Unit)? = null,
+        onTakeover: (suspend () -> Unit)? = null
+    ) {
+        val layer = browser.automationLayer ?: return
+        val applyLock = Runnable {
+            if (!isDestroyed.get()) layer.setLocked(locked, onStop, onTakeover, text)
         }
-        timer.isRepeats = true
-        timer.start()
-        javax.swing.Timer(RIPPLE_DURATION_MS.toInt() + 50) { timer.stop() }.apply {
-            isRepeats = false
-            start()
-        }
+        if (SwingUtilities.isEventDispatchThread()) applyLock.run()
+        else SwingUtilities.invokeLater(applyLock)
     }
-
-    fun updateMouseTrail(viewportX: Int, viewportY: Int) {
-        val panel = lockPanel ?: return
-        trailPoints.add(java.awt.Point(viewportX, viewportY))
-        if (trailPoints.size > MAX_TRAIL) trailPoints.removeAt(0)
-        SwingUtilities.invokeLater { panel.repaint() }
-    }
-
-    /**
-     * Locks/unlocks user interaction.
-     * locked=true: overlays the JCEF component with an AWT panel that swallows all
-     * user input and renders the mouse trail. locked=false: removes the panel.
-     * CDP-driven automation is unaffected either way.
-     */
-    fun setInteractionLocked(locked: Boolean) {
-        SwingUtilities.invokeLater {
-            val comp = cefBrowser.uiComponent ?: return@invokeLater
-            val parent = comp.parent ?: return@invokeLater
-
-            if (locked) {
-                if (lockPanel != null) return@invokeLater
-                val panel = object : javax.swing.JPanel(null) {
-                    override fun paintComponent(g: java.awt.Graphics) {
-                        super.paintComponent(g)
-                        val g2 = g as java.awt.Graphics2D
-                        g2.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON)
-
-                        g2.color = java.awt.Color(0, 0, 0, 60)
-                        g2.fillRect(0, 0, width, height)
-
-                        val pts = trailPoints.toList()
-                        if (pts.size >= 2) {
-                            for (i in 1 until pts.size) {
-                                val alpha = (i.toFloat() / pts.size * 200).toInt()
-                                val size = (i.toFloat() / pts.size * 8).toInt().coerceAtLeast(2)
-                                g2.color = java.awt.Color(180, 60, 20, alpha)
-                                g2.stroke = java.awt.BasicStroke(size.toFloat(), java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND)
-                                g2.drawLine(pts[i-1].x, pts[i-1].y, pts[i].x, pts[i].y)
-                            }
-                        }
-                        pts.lastOrNull()?.let { p ->
-                            g2.color = java.awt.Color(180, 60, 20, 230)
-                            g2.fillOval(p.x - 14, p.y - 14, 28, 28)
-                            g2.color = java.awt.Color(255, 255, 255, 200)
-                            g2.stroke = java.awt.BasicStroke(2f)
-                            g2.drawOval(p.x - 14, p.y - 14, 28, 28)
-                        }
-
-                        val now = System.currentTimeMillis()
-                        for (ripple in clickRipples.toList()) {
-                            val elapsed = now - ripple.startMs
-                            val progress = (elapsed.toFloat() / RIPPLE_DURATION_MS).coerceIn(0f, 1f)
-                            val maxRadius = 60
-                            val radius = (progress * maxRadius).toInt()
-                            val alpha = ((1f - progress) * 255).toInt()
-                            g2.color = java.awt.Color(180, 60, 20, (alpha * 0.7f).toInt())
-                            g2.stroke = java.awt.BasicStroke(2.5f)
-                            g2.drawOval(ripple.x - radius, ripple.y - radius, radius * 2, radius * 2)
-                            val innerRadius = ((1f - progress) * 20).toInt().coerceAtLeast(0)
-                            g2.color = java.awt.Color(200, 70, 20, alpha)
-                            g2.fillOval(ripple.x - innerRadius, ripple.y - innerRadius, innerRadius * 2, innerRadius * 2)
-                        }
-                    }
-                }.apply {
-                    isOpaque = false
-                    background = java.awt.Color(0, 0, 0, 0)
-                    bounds = comp.bounds
-                    cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.WAIT_CURSOR)
-                    // Empty listeners swallow all user input events
-                    addMouseListener(object : java.awt.event.MouseAdapter() {})
-                    addMouseMotionListener(object : java.awt.event.MouseMotionAdapter() {})
-                    addMouseWheelListener { /* consume */ }
-                    addKeyListener(object : java.awt.event.KeyAdapter() {})
-                    isFocusable = true
-                }
-                lockPanel = panel
-                parent.add(panel)
-                parent.setComponentZOrder(panel, 0)
-                parent.revalidate()
-                parent.repaint()
-            } else {
-                lockPanel?.let { panel ->
-                    parent.remove(panel)
-                    parent.revalidate()
-                    parent.repaint()
-                }
-                lockPanel = null
-                trailPoints.clear()
-            }
-        }
-    }
-
 
     override fun reload() {
         if (!isDestroyed.get()) {
@@ -1107,7 +1045,8 @@ class JvmWebView(
      * 3. Compute viewport coords: clientX = x - scrollX, clientY = y - scrollY
      * 4. Dispatch mouseMoved → mousePressed → mouseReleased via CDP
      */
-    suspend fun clickByCoordinates(x: Int, y: Int, popupSelector: String? = null): Pair<Int, Int>? {
+    @JvmSynthetic
+    internal suspend fun clickByCoordinates(x: Int, y: Int, popupSelector: String? = null): Pair<Int, Int>? {
         if (isDestroyed.get()) return null
         val devTools = cefBrowser.devToolsClient ?: return null
         if (devTools.isClosed) return null
@@ -1163,7 +1102,8 @@ class JvmWebView(
      * Pure CDP hover implementation using Input.dispatchMouseEvent with type mouseMoved.
      * Coordinates are CSS viewport pixels (same system as clickByCoordinates).
      */
-    suspend fun hoverByCoordinates(x: Int, y: Int, popupSelector: String? = null) {
+    @JvmSynthetic
+    internal suspend fun hoverByCoordinates(x: Int, y: Int, popupSelector: String? = null) {
         if (isDestroyed.get()) return
         val devTools = cefBrowser.devToolsClient ?: return
         if (devTools.isClosed) return
@@ -1261,7 +1201,8 @@ class JvmWebView(
      * keys (Enter) inert — the browser never sees a complete keypress, so
      * implicit form submission does not fire.
      */
-    fun pressKey(key: KeyboardKey) {
+    @JvmSynthetic
+    internal fun pressKey(key: KeyboardKey) {
         if (isDestroyed.get()) return
         val keyCode = keyToWindowsKeyCode(key)
         val text = keyToKeyText(key)
@@ -1286,7 +1227,8 @@ class JvmWebView(
     /**
      * Presses a key combination (modifier + key) using CDP.
      */
-    fun pressKeyCombination(modifier: KeyboardKey, key: KeyboardKey) {
+    @JvmSynthetic
+    internal fun pressKeyCombination(modifier: KeyboardKey, key: KeyboardKey) {
         if (isDestroyed.get()) return
         val keyCode = keyToWindowsKeyCode(key)
         val modMask = keyToCdpModifierMask(modifier)
@@ -1381,7 +1323,8 @@ class JvmWebView(
     /**
      * Types a single character using CDP.
      */
-    fun typeChar(char: Char) {
+    @JvmSynthetic
+    internal fun typeChar(char: Char) {
         if (isDestroyed.get()) return
         val devTools = cefBrowser.devToolsClient ?: return
         
@@ -1394,7 +1337,8 @@ class JvmWebView(
         )
     }
 
-    fun resizeViewport(width: Int, height: Int) {
+    @JvmSynthetic
+    internal fun resizeViewport(width: Int, height: Int) {
         if (isDestroyed.get()) return
         if (width <= 0 || height <= 0) return
         SwingUtilities.invokeLater {
@@ -1405,9 +1349,7 @@ class JvmWebView(
                 outer.setSize(width, height)
             }
 
-            val osrComp = outer.components
-                .filterIsInstance<KBCefOsrComponent>()
-                .firstOrNull()
+            val osrComp = cefBrowser.uiComponent as? KBCefOsrComponent
             if (osrComp != null) {
                 if (osrComp.width != width || osrComp.height != height) {
                     osrComp.setSize(width, height)
@@ -1420,6 +1362,7 @@ class JvmWebView(
 
     override fun destroy() {
         if (isDestroyed.compareAndSet(false, true)) {
+            browser.automationLayer?.let { layer -> SwingUtilities.invokeLater { layer.setLocked(false) } }
             debug.disable()
             jsCallbacks.values.forEach { it.dispose() }
             jsCallbacks.clear()
@@ -1516,7 +1459,8 @@ class JvmWebView(
         updateMouseTrail(viewportX, viewportY)
     }
 
-    suspend fun scrollByCoordinates(x: Int, y: Int, deltaX: Int, deltaY: Int) {
+    @JvmSynthetic
+    internal suspend fun scrollByCoordinates(x: Int, y: Int, deltaX: Int, deltaY: Int) {
         if (isDestroyed.get()) return
         val devTools = cefBrowser.devToolsClient ?: return
         if (devTools.isClosed) return
@@ -1560,7 +1504,8 @@ class JvmWebView(
         }
     }
 
-    suspend fun dragByCoordinates(startX: Int, startY: Int, endX: Int, endY: Int) {
+    @JvmSynthetic
+    internal suspend fun dragByCoordinates(startX: Int, startY: Int, endX: Int, endY: Int) {
         // Start and end are resolved serially to avoid concurrent writes to the shared result vars
         var startAwtX = -1
         var startAwtY = -1
@@ -1579,6 +1524,8 @@ class JvmWebView(
         }
 
         val modifiers = java.awt.event.InputEvent.BUTTON1_DOWN_MASK
+        val dpr = getDevicePixelRatio()
+        showPointerFeedback(startAwtX / dpr, startAwtY / dpr, pressed = true)
         cefBrowser.sendMouseEvent(java.awt.event.MouseEvent(comp, java.awt.event.MouseEvent.MOUSE_MOVED, System.currentTimeMillis(), 0, startAwtX, startAwtY, 0, false, java.awt.event.MouseEvent.NOBUTTON))
         cefBrowser.sendMouseEvent(java.awt.event.MouseEvent(comp, java.awt.event.MouseEvent.MOUSE_PRESSED, System.currentTimeMillis(), modifiers, startAwtX, startAwtY, 1, false, java.awt.event.MouseEvent.BUTTON1))
 
@@ -1588,15 +1535,12 @@ class JvmWebView(
             val currX = (startAwtX + (endAwtX - startAwtX) * ratio).toInt()
             val currY = (startAwtY + (endAwtY - startAwtY) * ratio).toInt()
             cefBrowser.sendMouseEvent(java.awt.event.MouseEvent(comp, java.awt.event.MouseEvent.MOUSE_DRAGGED, System.currentTimeMillis(), modifiers, currX, currY, 0, false, java.awt.event.MouseEvent.NOBUTTON))
+            showPointerFeedback(currX / dpr, currY / dpr, pressed = false)
             kotlinx.coroutines.delay(20)
         }
 
         cefBrowser.sendMouseEvent(java.awt.event.MouseEvent(comp, java.awt.event.MouseEvent.MOUSE_RELEASED, System.currentTimeMillis(), modifiers, endAwtX, endAwtY, 1, false, java.awt.event.MouseEvent.BUTTON1))
 
-        // Trail and ripple use CSS viewport coords (the AWT mouse events above use physical pixels)
-        updateMouseTrail(startX, startY)
-        updateMouseTrail(endX, endY)
-        triggerClickAnimation(endX, endY)
     }
 
     private fun setupNativeJsDialogHandling() {
@@ -1610,13 +1554,19 @@ class JvmWebView(
                 callback: CefJSDialogCallback,
                 suppressMessage: BoolRef
             ): Boolean {
+                if (cefDebug.isEnabled) {
+                    val type = when (dialogType) {
+                        CefJSDialogHandler.JSDialogType.JSDIALOGTYPE_CONFIRM -> DialogType.CONFIRM
+                        CefJSDialogHandler.JSDialogType.JSDIALOGTYPE_PROMPT -> DialogType.PROMPT
+                        else -> DialogType.ALERT
+                    }
+                    cefDebug.captureNativeDialog(type, messageText, defaultPromptText, originUrl) { accept, prompt ->
+                        callback.Continue(accept, prompt)
+                    }
+                    return true
+                }
                 val client = webChromeClient
                 if (client == null) {
-                    if (debug.isEnabled) {
-                        // Debug mode — return true without callback to prevent native dialog.
-                        // KBDebug captures via CDP Page.javascriptDialogOpening and responds via CDP.
-                        return true
-                    }
                     // No listener: dismiss the dialog and suppress the native popup so
                     // native dialogs cannot interfere with automation
                     when (dialogType) {
@@ -1702,13 +1652,9 @@ class JvmWebView(
             val defaultPrompt = params["defaultPrompt"]?.jsonPrimitive?.content
             val url = params["url"]?.jsonPrimitive?.content ?: ""
 
+            if (cefDebug.isEnabled) return
             val client = webChromeClient
             if (client == null) {
-                if (debug.isEnabled) {
-                    // Debug mode active — KBDebug will capture the dialog via its own CDP listener,
-                    // and respondDialog() will handle it. Don't auto-dismiss.
-                    return
-                }
                 // No listener: cancel the dialog so the pending JS does not hang
                 devTools.executeDevToolsMethod("Page.handleJavaScriptDialog", """{"accept":false}""")
                 return
@@ -1864,19 +1810,6 @@ internal actual suspend fun performHoverByCoordinates(
     if (webView is JvmWebView) {
         webView.hoverByCoordinates(x, y, popupSelector)
     }
-}
-
-internal actual suspend fun verifyElementAtCdp(
-    webView: KBWebView,
-    vx: Int,
-    vy: Int
-): String? {
-    if (webView !is JvmWebView) return null
-    val devTools = webView.cefBrowser.devToolsClient ?: return null
-    if (devTools.isClosed) return null
-    return webView.evaluateJsViaCdp(devTools,
-        "(function(){ var el = document.elementFromPoint($vx, $vy); if (!el) return 'NO_ELEMENT'; return JSON.stringify({tag: el.tagName.toLowerCase(), id: el.id || ''}); })()"
-    )
 }
 
 internal actual suspend fun performScrollByCoordinates(
@@ -2164,4 +2097,24 @@ internal actual suspend fun findElementsNative(
         // CDP path failed, return null to fallback to JS path
         null
     }
+}
+
+/** Desktop OSR overload that lets the host pause its automation at handover. */
+fun KBPage.setInteractionLocked(locked: Boolean, onTakeover: suspend () -> Unit) {
+    (webView as? JvmWebView)?.setInteractionLocked(locked, onTakeover)
+}
+
+/** Desktop OSR overload with independent callbacks for stopping and taking over. */
+fun KBPage.setInteractionLocked(locked: Boolean, onStop: suspend () -> Unit, onTakeover: suspend () -> Unit) {
+    (webView as? JvmWebView)?.setInteractionLocked(locked, onStop, onTakeover)
+}
+
+/** Desktop OSR overload with text localized by the host. */
+fun KBPage.setInteractionLocked(
+    locked: Boolean,
+    text: AutomationOverlayText,
+    onStop: (suspend () -> Unit)? = null,
+    onTakeover: (suspend () -> Unit)? = null
+) {
+    (webView as? JvmWebView)?.setInteractionLocked(locked, text, onStop, onTakeover)
 }

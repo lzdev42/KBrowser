@@ -6,7 +6,7 @@ import java.awt.Component
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
 
-object KBCefEventUtils {
+internal object KBCefEventUtils {
     private val CEF_2_JAVA_KEYCODES = mutableMapOf<Int, Int>()
     private val CEF_2_JAVA_MODIFIERS = mutableMapOf<Int, Int>()
 

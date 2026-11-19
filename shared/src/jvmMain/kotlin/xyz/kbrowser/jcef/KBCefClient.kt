@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.ConcurrentLinkedQueue
 import javax.swing.SwingUtilities
 
-class KBCefClient(val cefClient: CefClient) : KBCefDisposable {
+internal class KBCefClient(@get:JvmSynthetic internal val cefClient: CefClient) : KBCefDisposable {
     private val myIsDisposed = AtomicBoolean(false)
     val jsQueryPool = JSQueryPool()
     

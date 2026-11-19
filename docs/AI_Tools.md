@@ -61,7 +61,7 @@ opencode 配置示例（`~/.config/opencode/opencode.json`）：
 ```
 
 Claude Code: `claude mcp add kbrowser -- /绝对路径/run-mcp-server.sh`。
-启动后 AI 端即出现本页描述的 8 个 `browser_*` 工具。
+启动后可用 7 个 SDK 工具和 Demo 专用的 `browser_eval` 测试工具。
 
 ## Agent 循环
 
@@ -74,8 +74,7 @@ browser_act(scroll_to, refid)        → 视口外元素滚入
 browser_tabs(close_others)           → 收尾清理
 ```
 
-设计原则：**refid 是唯一元素句柄**（来自 snapshot 的 YAML）；鼠标事件派发前检查目标和遮挡；
-错误即数据（`isError:true` 的结果携带恢复指引，AI 可自我纠正）；所有工具支持可选 `pageId`。
+操作和读取使用快照中的 ref。鼠标按下前会复查目标和遮挡。省略 `pageId` 时使用当前活跃页。
 
 ---
 
@@ -113,26 +112,52 @@ browser_tabs(close_others)           → 收尾清理
 | `urls` | boolean | 包含链接的 href，默认关闭 |
 | `pageId` | string | 目标 tab |
 
+下面是 MCP 快照的输出示例。SDK 的 `SnapshotResult.yaml` 不带工具层添加的 `pageId`。
+
+```yaml
+pageId: "8721"
+url: "https://shop.example/cart"
+innerWidth: 1280
+innerHeight: 720
+scrollX: 0
+scrollY: 0
+nodes:
+  - role: "region"
+    refid: "r10"
+    text: "结果列表"
+    scrollable: "true"
+    children:
+      - role: "button"
+        refid: "r23"
+        text: "提交"
+        occludedBy: "backend:314"
+```
+
+`occludedBy` 是快照时的中心点遮挡线索，值可以是 ref 或 `backend:<id>`。只有本次快照实际输出的 ref 才适合交给工具。滚动容器通过 `scrollable: "true"` 标记。控件状态以字符串输出，例如 `checked: "true"`。
+
 ### browser_act
 
 交互工具。普通 JVM 点击在派发 CDP 鼠标事件前解析当前节点并检查遮挡。提交、导航等结果可用 `browser_get` 或 `browser_observe` 读取。
 
 | `action` | 必需参数 | 说明 |
 |---|---|---|
-| `click` | `refid` | CDP 鼠标事件。仅当显式传入 `fallbackJs=true` 时允许遮挡后改用 DOM click |
-| `type` | `refid`, `text` | 点击聚焦 → 逐字符物理键入（30-150ms 随机延迟，拟人） |
+| `click` | `refid` | 实时定位与遮挡预检，通过后派发 CDP 鼠标事件 |
+| `type` | `refid`, `text` | 直接聚焦目标，再插入文本。可选 `delayMs` 控制逐字间隔 |
 | `fill` | `refid`, `text` | JS 设值 + 回读验证（长文本用它，不用 `type`） |
 | `select` | `refid`, `text` | `<select>` 选中匹配 option |
 | `press` | `key`, 可选 `refid` | 有 refid 先聚焦；支持组合键 `"Control+a"` |
 | `hover` | `refid` | 物理悬停 |
-| `scroll` | `refid` 或 `x,y` + `dx,dy` | 物理滚轮；返回 scrollTop 前后对比验证 |
+| `scroll` | 可选 `refid`、`dx`、`dy` | 有 `refid` 时滚动该元素。无 `refid` 时滚动整页。返回实际滚动量 |
+| `wheel` | 文档坐标 `x,y`，`dx,dy` | 在坐标处发送滚轮输入，允许浏览器按默认规则传播 |
 | `scroll_to` | `refid` | 元素滚入视口中心；返回实际 rect 验证可见性 |
 | `drag` | `startRefid`, `endRefid` | 物理拖拽 |
 | `upload` | `refid`, `paths` | CDP `DOM.setFileInputFiles`，无需文件对话框（仅 JVM） |
-| `dialog` | `accept`（,`promptText`） | 处理 `observe(delta)` 报告的 JS alert/confirm/prompt |
-| `wait_for` | `text` / `textGone` / `urlPattern`（至少一个） | 200ms 轮询等待条件，AND 组合，默认 10s 上限（`timeoutMs` 可调，最大 60s） |
+| `dialog` | 可选 `accept`（默认 true）、`promptText` | 处理 `browser_observe(kind="delta")` 报告的 JS alert/confirm/prompt |
+| `wait_for` | `text` / `textGone` / `urlPattern` / `selector`（至少一个） | 也可用 `selector` 等待 `visible`、`hidden`、`attached` 或 `detached`。条件取 AND，默认超时 10s，最大 60s |
 | `reload` | — | 重新加载当前页（之后需重新 snapshot） |
 | `wait` | `ms` | 纯等待（≤10s），能用 `wait_for` 时优先 `wait_for` |
+
+原生 JavaScript 对话框会暂停当前鼠标操作，并通过 `browser_observe` 暴露给 agent。macOS 桌面默认使用本地离屏 JCEF，通过 CEF 回调应答 `alert`、`confirm` 和 `prompt`。显式启用 `-Dkbrowser.jcef.remote=true` 会切回远程渲染，该模式下 macOS 的原生弹窗不能自动应答。
 
 ### browser_get
 
@@ -143,6 +168,20 @@ browser_tabs(close_others)           → 收尾清理
 | `refid` | string | 快照中的目标元素引用 |
 | `attribute` | string | 可选属性名，例如 `href` 或 `aria-expanded` |
 | `pageId` | string | 目标 tab，缺省为活跃 tab |
+
+工具返回一个包含 JSON 的文本项。下面是勾选框的返回示例。没有值、勾选状态或指定属性时，对应字段为 `null`。`rect` 使用 CSS 视口像素。
+
+```json
+{
+  "tag": "input",
+  "text": "",
+  "value": "on",
+  "checked": true,
+  "disabled": false,
+  "attribute": "gift-wrap",
+  "rect": {"x": 20, "y": 630, "width": 16, "height": 16}
+}
+```
 
 ### browser_observe
 
@@ -166,9 +205,9 @@ browser_tabs(close_others)           → 收尾清理
 | `close` | `pageId` | 关闭指定 tab（拒绝关闭最后一个） |
 | `close_others` | — | 关闭除活跃 tab 外的所有 tab（多 tab 任务收尾） |
 
-### browser_eval
+### Demo 测试工具 browser_eval
 
-执行 JS 表达式并返回结果，读取 AX 树之外的数据。
+Demo transport 提供 `browser_eval` 给回归脚本读取测试页面状态。宿主注册的 `BrowserTools` 提供基于 ref 的 `browser_get` 和 `browser_act`。
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
@@ -179,15 +218,30 @@ browser_tabs(close_others)           → 收尾清理
 
 ## 返回格式与错误约定
 
-- 成功：`ToolResult(content, isError=false)`；MCP 下为 `isError:false` 的 tool result
-- 失败：`isError=true`，文本以 `ERROR:` 开头——**错误是给 AI 读的数据，不是协议错误**
-- `STALE_REFID`：refid 失效（导航/动态更新后），指引重新 snapshot
-- `ElementNotFoundException` / `IllegalArgumentException` 等同样落为 isError 文本
-- snapshot 接近 80,000 字符时省略完整节点并标记 `truncated: true`
+| 工具 | 载荷 |
+|---|---|
+| `browser_navigate`、`browser_navigate_back`、`browser_snapshot` | 一个文本项，包含 `pageId` 和 YAML。接近工具预算时标记 `truncated: true` |
+| `browser_act` | 一个动作结果文本项，例如 `ok (scrolled dx=0.0 dy=160.0)`、`ok (unchanged dx=0.0 dy=0.0)`、`sent (no verification available)` 或 `FAILED: click intercepted by div#overlay` |
+| `browser_get`、`browser_tabs(action=list)` | 一个包含 JSON 的文本项 |
+| `browser_observe(kind=delta)` | JSON 文本，包含 `url`、`navigated`、`activeDialog`（字符串或 null）、`errors` 和 `requests` |
+| `browser_observe(kind=screenshot)` | 图像项。在 MCP 里含 Base64 `data` 和 `mimeType` |
+| `browser_eval` | 结果文本，结构值可在调用方解析 |
+
+工具异常和失效 ref 返回 `isError: true`，文本以 `ERROR:` 开头。预检拦截等动作结果会返回 `FAILED: ...`，此时 `isError` 仍为 `false`。两种情况都需要调用方处理。遇到 `STALE_REFID` 时重新获取快照。显示 `sent, unverified (JavaScript dialog opened; …)` 时先调用 `browser_observe` 获取弹窗信息，然后通过 `browser_act` 的 `dialog` 动作应答。
+
+## 桌面 SDK 验收
+
+使用带 JCEF 的 JetBrains Runtime，从仓库根目录执行。两项任务分别运行离屏 OSR 和挂载窗口的非 OSR，断言实际的 `JvmWebView.isOSR`，再直接调用 `KBrowser.newPage()` 和 `KBPage` 验证整页、浮窗、加载更多列表的独立滚动，以及实时读取、遮挡、原生确认框应答和 PNG 截图。
+
+```bash
+./gradlew :desktopApp:verifyDesktopSdk :desktopApp:verifyDesktopSdkWindowed
+```
+
+Demo 自带的 MCP server 只用于让 AI 驱动 Demo。需要调试这个测试入口时可运行 `./gradlew :desktopApp:exportMcpLaunch` 和 `python3 desktopApp/scripts/test_nested_scroll.py`。SDK 调用和验收均不需要它。移动端使用通用 `KBWebView`。
 
 ## 刻意不暴露的能力
 
 - **selector 定位器全家**（getByRole/getByText/...）：工具使用快照中的 refid
-- **手动 js 系列**（jsClick/jsFill/...）：遮挡降级自动化，AI 不选变体
-- **坐标点击**（clickByCoordinates）：实测 refid 路径严格更优（遮挡检测/无坐标系换算/token），坐标仅保留给滚动兜底
-- **executeCdp**：留给宿主逃生舱，不给 AI
+- **手动 js 系列**（jsClick/jsFill/...）：给宿主代码显式使用
+- **坐标点击**（clickByCoordinates）：给宿主使用；工具层的坐标输入只用于显式 `wheel`
+- **执行任意 CDP 命令**：仅供 SDK 内部使用

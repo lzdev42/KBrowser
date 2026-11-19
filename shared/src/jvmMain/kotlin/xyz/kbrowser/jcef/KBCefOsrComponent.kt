@@ -15,7 +15,7 @@ import kotlin.math.roundToInt
  * Ported from IntelliJ IDEA's JBCefOsrComponent, keeping the resize debounce
  * logic (100ms) that prevents JCEF native crashes during fast window dragging.
  */
-class KBCefOsrComponent : JPanel() {
+internal class KBCefOsrComponent : JPanel() {
 
     companion object {
         /** Matches IDEA: 100ms throttle; high-frequency wasResized calls crash JCEF's native layer. */
@@ -25,6 +25,7 @@ class KBCefOsrComponent : JPanel() {
     @Volatile private var myRenderHandler: KBCefOsrHandler? = null
     @Volatile private var myBrowser: CefBrowser? = null
 
+    internal var userInteractionLocked = false
     private var myScale: Double = 1.0
 
     @Volatile
@@ -195,6 +196,16 @@ class KBCefOsrComponent : JPanel() {
         }
     }
 
+    override fun processEvent(e: AWTEvent) {
+        if (userInteractionLocked) {
+            when (e) {
+                is InputEvent -> { e.consume(); return }
+                is InputMethodEvent -> { e.consume(); return }
+            }
+        }
+        super.processEvent(e)
+    }
+
     override fun processMouseEvent(e: MouseEvent) {
         super.processMouseEvent(e)
         if (e.isConsumed) return
@@ -312,7 +323,7 @@ class KBCefOsrComponent : JPanel() {
      * INPUT_METHOD_TEXT_CHANGED and CARET_POSITION_CHANGED reach their listeners.
      */
     fun forwardInputMethodEvent(e: InputMethodEvent) {
-        processInputMethodEvent(e)
+        if (userInteractionLocked) e.consume() else processInputMethodEvent(e)
     }
 
     private fun onGraphicsConfigurationChanged() {

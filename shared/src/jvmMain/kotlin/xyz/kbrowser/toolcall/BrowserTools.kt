@@ -11,7 +11,6 @@ import kotlinx.serialization.json.putJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import xyz.kbrowser.webview.KBPage
-import xyz.kbrowser.webview.KeyboardKey
 import xyz.kbrowser.webview.OperationResult
 import xyz.kbrowser.webview.SnapshotMode
 import xyz.kbrowser.webview.SnapshotOptions
@@ -29,10 +28,9 @@ import java.util.Base64
  * - browser_get           : live text, value, state, geometry or a named DOM attribute by ref
  * - browser_observe       : delta (what changed) / network body / health / screenshot / tabs
  * - browser_tabs          : list / close / close_others — multi-tab hygiene
- * - browser_eval          : JS escape hatch
  *
  * Every tool accepts an optional `pageId`; omitted = active tab. Intentionally NOT
- * exposed: selector-based locators, manual js* variants, executeCdp.
+ * exposed: selector-based locators, manual js* variants, arbitrary JavaScript, and raw CDP.
  *
  * Bind via [listSpecs] (for the host's tool registry) + [call] (dispatch), against a
  * host-provided [BrowserToolSession].
@@ -74,24 +72,27 @@ class BrowserTools(private val session: BrowserToolSession) {
         add(ToolSpec("browser_act",
             "Perform one interaction on the page. Refids come from browser_snapshot. JVM pointer actions resolve refs against the current document and check hit targets before dispatching clicks. Read current state with browser_get or browser_observe.",
             schema {
-                prop("action", "string", "click=physical click; type=click focus then physical typing (human-like); fill=JS set value + verify (for plain fields); press=key after focusing (or global); select=pick option in <select>; hover; scroll; drag; upload=set files on input[type=file]; dialog=answer a JS alert/confirm/prompt reported by observe; wait_for=wait until text appears/disappears or URL changes; scroll_to=scroll an element into view (refid, returns its viewport rect); reload=re-render current page (returns fresh snapshot); wait=sleep", required = true, enum = listOf("click","type","fill","press","select","hover","scroll","scroll_to","drag","upload","dialog","wait_for","reload","wait"))
+                prop("action", "string", "click=physical click; type=focus element and insert text; fill=JS set value + verify (for plain fields); press=key after focusing (or global); select=pick option in <select>; hover; scroll=scroll page or the specified element; wheel=send wheel input at document coordinates; drag; upload=set files on input[type=file]; dialog=answer a JS alert/confirm/prompt reported by observe; wait_for=wait until text appears/disappears or URL changes; scroll_to=scroll an element into view (refid, returns its viewport rect); reload=re-render current page (returns fresh snapshot); wait=sleep", required = true, enum = listOf("click","type","fill","press","select","hover","scroll","wheel","scroll_to","drag","upload","dialog","wait_for","reload","wait"))
                 prop("refid", "string", "Target element refid from snapshot (required for click/type/fill/select/hover/upload/scroll_to; drag uses startRefid)")
                 prop("text", "string", "Text for type/fill/select; wait_for: text to wait for")
+                prop("delayMs", "integer", "Optional delay between characters for type (default 0)")
                 prop("textGone", "string", "wait_for: wait until this text disappears")
+                prop("selector", "string", "wait_for: CSS selector for the requested element state")
+                prop("state", "string", "wait_for selector: visible (default), hidden, attached or detached",
+                    enum = listOf("visible", "hidden", "attached", "detached"))
                 prop("urlPattern", "string", "wait_for: wait until URL contains this fragment")
                 prop("timeoutMs", "integer", "wait_for: max wait in ms (default 10000, max 60000)")
                 prop("key", "string", "press: e.g. \"Enter\", \"Tab\", \"Control+a\", \"Meta+c\"")
                 prop("startRefid", "string", "drag: source refid (or use refid)")
                 prop("endRefid", "string", "drag: destination refid (required for drag)")
-                prop("x", "integer", "scroll: document X when no refid")
-                prop("y", "integer", "scroll: document Y when no refid")
+                prop("x", "integer", "wheel: document X (required)")
+                prop("y", "integer", "wheel: document Y (required)")
                 prop("dx", "integer", "scroll: horizontal delta, positive = right")
                 prop("dy", "integer", "scroll: vertical delta, positive = down")
                 prop("paths", "array", "upload: absolute file paths")
                 prop("accept", "boolean", "dialog: true=OK/accept, false=cancel/dismiss")
                 prop("promptText", "string", "dialog: text for prompt dialogs")
                 prop("ms", "integer", "wait: milliseconds (max 10000)")
-                prop("fallbackJs", "boolean", "click: retry via DOM click when physically occluded (default false)")
                 prop("pageId", "string", "Target tab; omitted = active tab")
             }))
         add(ToolSpec("browser_get",
@@ -115,12 +116,7 @@ class BrowserTools(private val session: BrowserToolSession) {
                 prop("action", "string", "list (default) | close | close_others", enum = listOf("list","close","close_others"))
                 prop("pageId", "string", "close: id of the tab to close")
             }))
-        add(ToolSpec("browser_eval",
-            "Run a JavaScript expression in the page and return the result. Use for reading values not in the accessibility tree. The expression should return a string/number/JSON-serializable value.",
-            schema {
-                prop("expression", "string", "JS expression, e.g. \"document.title\" or \"JSON.stringify(location)\"", required = true)
-                prop("pageId", "string", "Target tab; omitted = active tab")
-            }))
+
     }
 
     /** JSON Schema object builder with required-prop tracking. */
@@ -175,7 +171,6 @@ class BrowserTools(private val session: BrowserToolSession) {
             }
             "browser_observe" -> observe(args)
             "browser_tabs" -> tabs(args)
-            "browser_eval" -> listOf(ToolContent.Text(eval(args.str("expression") ?: throw IllegalArgumentException("expression is required"), args.str("pageId"))))
             else -> throw IllegalArgumentException("Unknown tool: $name")
         }
         ToolResult(content, isError = false)
@@ -239,40 +234,32 @@ class BrowserTools(private val session: BrowserToolSession) {
     private suspend fun act(a: JsonObject): List<ToolContent> {
         val action = a.str("action") ?: throw IllegalArgumentException("action is required")
         val page = session.resolve(a.str("pageId"))
-        val out = mutableListOf<String>()
         return listOf(ToolContent.Text(when (action) {
-            "click" -> {
-                val refid = a.str("refid") ?: throw IllegalArgumentException("refid is required for click")
-                val r = page.click(refid)
-                out.add(r.describe())
-                if (r is OperationResult.Failure && r.reason.startsWith("click intercepted") && a.bool("fallbackJs") == true) {
-                    page.jsClick(refid)
-                    out.add("physical click failed (${r.reason}); retried via DOM click")
-                }
-                out.joinToString("; ")
-            }
+            "click" -> page.click(a.refidOrThrow("click")).describe()
             "hover" -> { page.hover(a.refidOrThrow("hover")); "hover sent" }
             "scroll" -> {
                 val dx = a.int("dx") ?: 0
                 val dy = a.int("dy") ?: 0
                 val refid = a.str("refid")
                 val r = if (!refid.isNullOrBlank()) page.scroll(refid, dx, dy)
-                    else page.scrollByCoordinates(a.int("x") ?: 640, a.int("y") ?: 360, dx, dy)
+                    else page.scrollPage(dx, dy)
                 r.describe()
             }
+            "wheel" -> page.scrollByCoordinates(
+                a.int("x") ?: throw IllegalArgumentException("x is required for wheel"),
+                a.int("y") ?: throw IllegalArgumentException("y is required for wheel"),
+                a.int("dx") ?: 0, a.int("dy") ?: 0
+            ).describe()
             "drag" -> {
                 val start = a.str("startRefid") ?: a.str("refid")
                     ?: throw IllegalArgumentException("startRefid is required for drag")
                 val end = a.str("endRefid") ?: throw IllegalArgumentException("endRefid is required for drag")
-                page.drag(start, end)
-                "drag $start -> $end sent"
+                page.drag(start, end).describe()
             }
             "type" -> {
                 val refid = a.refidOrThrow("type")
                 val text = a.str("text") ?: throw IllegalArgumentException("text is required for type")
-                val focus = page.click(refid)
-                if (focus is OperationResult.Failure) return listOf(ToolContent.Text(focus.describe()))
-                page.type(text)
+                page.typeElement(refid, text, a.int("delayMs") ?: 0)
                 "typed ${text.length} chars"
             }
             "fill" -> {
@@ -287,15 +274,9 @@ class BrowserTools(private val session: BrowserToolSession) {
                 "selected '$value'"
             }
             "press" -> {
-                val key = parseKey(a.str("key") ?: throw IllegalArgumentException("key is required for press"))
-                a.str("refid")?.let { refid ->
-                    val focus = page.click(refid)
-                    if (focus is OperationResult.Failure) return listOf(ToolContent.Text(focus.describe()))
-                }
-                val modifier = a.str("key")!!.takeIf { it.contains("+") }?.substringBefore("+")
-                if (modifier != null) page.pressKeyCombination(parseKey(modifier), parseKey(a.str("key")!!.substringAfter("+")))
-                else page.press(key)
-                "pressed ${a.str("key")}"
+                val key = a.str("key") ?: throw IllegalArgumentException("key is required for press")
+                page.pressInput(key, a.str("refid"))
+                "pressed $key"
             }
             "upload" -> {
                 val paths = (a["paths"] as? kotlinx.serialization.json.JsonArray)
@@ -312,11 +293,11 @@ class BrowserTools(private val session: BrowserToolSession) {
                 val text = a.str("text")
                 val textGone = a.str("textGone")
                 val urlPattern = a.str("urlPattern")
-                if (text == null && textGone == null && urlPattern == null) {
-                    throw IllegalArgumentException("wait_for needs at least one of text / textGone / urlPattern")
-                }
-                page.waitFor(text, textGone, urlPattern, (a.int("timeoutMs") ?: 10_000).toLong())
-                "condition met (text=$text, textGone=$textGone, urlPattern=$urlPattern)"
+                page.waitFor(
+                    text, textGone, urlPattern, (a.int("timeoutMs") ?: 10_000).toLong(),
+                    selector = a.str("selector"), state = a.str("state") ?: "visible"
+                )
+                "condition met"
             }
             "scroll_to" -> page.scrollIntoView(a.refidOrThrow("scroll_to")).describe()
             "reload" -> {
@@ -333,10 +314,6 @@ class BrowserTools(private val session: BrowserToolSession) {
         is OperationResult.Failure -> "FAILED: $reason"
         OperationResult.Acknowledged -> "sent (no verification available)"
     }
-
-    private fun parseKey(s: String): KeyboardKey =
-        KeyboardKey.entries.firstOrNull { it.name == s.trim().uppercase().replace(" ", "_") }
-            ?: throw IllegalArgumentException("unknown key '$s' (e.g. Enter, Tab, Escape, ArrowDown, Control+a)")
 
     // ── tabs ──────────────────────────────────────────────────────────────
 
@@ -425,17 +402,6 @@ class BrowserTools(private val session: BrowserToolSession) {
         return listOf(ToolContent.Image(Base64.getEncoder().encodeToString(bytes), "image/png"))
     }
 
-    private suspend fun eval(expression: String, pageId: String?): String {
-        val raw = session.resolve(pageId).evaluateJavascript(expression).trim()
-        // evaluateJavascript may return a JSON-encoded value or a bare string
-        // depending on platform; unwrap JSON strings, keep everything else as-is.
-        val v = try {
-            kotlinx.serialization.json.Json.parseToJsonElement(raw).let {
-                (it as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { p -> p.isString }?.content ?: raw
-            }
-        } catch (_: Exception) { raw }
-        return if (v.length > MAX_TEXT) v.take(MAX_TEXT) + "...[truncated]" else v
-    }
 }
 
 // ── JsonObject arg helpers ───────────────────────────────────────────────

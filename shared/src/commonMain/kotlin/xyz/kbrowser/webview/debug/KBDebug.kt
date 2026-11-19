@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.SharedFlow
  * Debug API for AI-driven browser automation.
  *
  * Provides a query-based inspection interface, dialog handling,
- * on-demand network response body retrieval, and raw CDP escape hatch.
+ * and on-demand network response body retrieval.
  *
  * Designed for MCP/toolcall usage: every method returns data directly
  * (no event subscription needed).
@@ -92,17 +92,6 @@ interface KBDebug {
      * @return response body string, or null if unavailable
      */
     suspend fun getResponseBody(requestId: String): String?
-
-    /**
-     * Execute a raw CDP (Chrome DevTools Protocol) method.
-     *
-     * Escape hatch for capabilities not wrapped by this API.
-     *
-     * @param method CDP method name, e.g. "Runtime.evaluate", "DOM.getDocument"
-     * @param params JSON parameter string, e.g. """{"expression":"1+1"}"""
-     * @return JSON result string, or null
-     */
-    suspend fun executeCdp(method: String, params: String): String?
 }
 
 // ── Inspection Result ────────────────────────────────────────────────────
@@ -226,7 +215,7 @@ data class DebugSnapshot(
 /**
  * No-op implementation for platforms without CDP (Android, iOS, fallback).
  */
-object KBDebugNoop : KBDebug {
+internal object KBDebugNoop : KBDebug {
     override fun enable() {}
     override fun disable() {}
     override val isEnabled: Boolean get() = false
@@ -250,5 +239,17 @@ object KBDebugNoop : KBDebug {
     )
 
     override suspend fun getResponseBody(requestId: String): String? = null
-    override suspend fun executeCdp(method: String, params: String): String? = null
+}
+
+internal interface CdpTransport {
+    @kotlin.jvm.JvmSynthetic
+    suspend fun executeCdp(method: String, params: String): String?
+}
+
+@kotlin.jvm.JvmSynthetic
+internal suspend fun KBDebug.executeCdp(method: String, params: String): String? =
+    (this as? CdpTransport)?.executeCdp(method, params)
+
+internal interface DialogAwarePointer {
+    suspend fun dispatchPointer(params: String, releaseAfterDialog: String?): Boolean
 }

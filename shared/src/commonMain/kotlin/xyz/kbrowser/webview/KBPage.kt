@@ -47,33 +47,6 @@ class KBPage(val webView: KBWebView) {
     private val nodeCacheWriteLock = Mutex()
     @Volatile private var nodeCache: Map<String, AxNode> = emptyMap()
 
-    private fun findPopupForNode(node: AxNode): AxNode? {
-        val cache = nodeCache
-        val popups = cache.values.filter { it.role == "dialog" || it.role == "alertdialog" }
-        if (popups.isEmpty()) return null
-
-        val refidToNode = cache
-
-        for (popup in popups) {
-            val visited = mutableSetOf<String>()
-            val queue = ArrayDeque<String>()
-            for (cid in popup.childIds) {
-                queue.add(cid)
-            }
-            while (queue.isNotEmpty()) {
-                val refid = queue.removeFirst()
-                if (refid in visited) continue
-                visited.add(refid)
-                if (refid == node.refid) return popup
-                val child = refidToNode[refid] ?: continue
-                for (cid in child.childIds) {
-                    if (cid !in visited) queue.add(cid)
-                }
-            }
-        }
-        return null
-    }
-
     suspend fun loadUrl(url: String) {
         withContext(Dispatchers.Main) {
             suspendCancellableCoroutine<Unit> { continuation ->
@@ -144,54 +117,19 @@ class KBPage(val webView: KBWebView) {
      */
     suspend fun scrollIntoView(refid: String): OperationResult {
         val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
-        liveRef(node)?.let { ref ->
-            val point = ref.run("""
-                this.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-                const r = this.getBoundingClientRect();
-                const win = this.ownerDocument.defaultView;
-                if (r.width <= 0 || r.height <= 0 || r.right <= 0 || r.bottom <= 0 ||
-                    r.left >= win.innerWidth || r.top >= win.innerHeight) {
-                    return { reason: 'target is outside the viewport' };
-                }
-                return { x: r.x, y: r.y, width: r.width, height: r.height };
-            """.trimIndent())
-            val reason = point["reason"]?.jsonPrimitive?.contentOrNull
-            return if (reason == null) OperationResult.Success("scroll_into_view", detail = point.toString())
-            else OperationResult.Failure("scroll_into_view", reason)
-        }
-        val escaped = node.selector.replace("\\", "\\\\").replace("'", "\\'")
-        val js = """
-            (function(){
-                var e = document.querySelector('$escaped');
-                if (!e) return JSON.stringify({ok:false});
-                e.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'});
-                var r = e.getBoundingClientRect();
-                return JSON.stringify({ok:true, top:Math.round(r.top), left:Math.round(r.left),
-                    width:Math.round(r.width), height:Math.round(r.height),
-                    vw:window.innerWidth, vh:window.innerHeight});
-            })()
-        """.trimIndent()
-        val result = evaluateJavascript(js).trim()
-        return try {
-            val obj = kotlinx.serialization.json.Json.parseToJsonElement(result) as kotlinx.serialization.json.JsonObject
-            val ok = (obj["ok"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toBoolean() ?: false
-            fun int(key: String) = (obj[key] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 0
-            when {
-                !ok -> OperationResult.Failure("scroll_into_view", "element not found by selector")
-                int("top") < int("vh") && int("top") + int("height") > 0 &&
-                    int("left") < int("vw") && int("left") + int("width") > 0 ->
-                    OperationResult.Success(
-                        "scroll_into_view",
-                        detail = "rect top=${int("top")} left=${int("left")} ${int("width")}x${int("height")} (viewport ${int("vw")}x${int("vh")})"
-                    )
-                else -> OperationResult.Failure(
-                    "scroll_into_view",
-                    "still out of viewport after scroll (top=${int("top")}, vh=${int("vh")})"
-                )
+        val point = runOnNode(node, """
+            this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            const r = this.getBoundingClientRect();
+            const win = this.ownerDocument.defaultView;
+            if (r.width <= 0 || r.height <= 0 || r.right <= 0 || r.bottom <= 0 ||
+                r.left >= win.innerWidth || r.top >= win.innerHeight) {
+                return { reason: 'target is outside the viewport' };
             }
-        } catch (e: Exception) {
-            OperationResult.Success("scroll_into_view", verified = false, detail = "scroll sent (verification failed: ${e.message})")
-        }
+            return { x: r.x, y: r.y, width: r.width, height: r.height };
+        """.trimIndent())
+        val reason = point["reason"]?.jsonPrimitive?.contentOrNull
+        return if (reason == null) OperationResult.Success("scroll_into_view", detail = point.toString())
+        else OperationResult.Failure("scroll_into_view", reason)
     }
 
     /**
@@ -202,36 +140,54 @@ class KBPage(val webView: KBWebView) {
      * - [urlPattern] : wait until current URL contains this fragment
      *
      * At least one condition must be provided; conditions are AND-combined.
-     * [timeoutMs] is capped at 60s; polls every 200ms.
+     * [selector] can require its element to be visible, hidden, attached, or detached.
+     * [timeoutMs] is capped at 60s.
      */
     suspend fun waitFor(
         text: String? = null,
         textGone: String? = null,
         urlPattern: String? = null,
-        timeoutMs: Long = 10_000
+        timeoutMs: Long = 10_000,
+        selector: String? = null,
+        state: String = "visible"
     ) {
-        require(text != null || textGone != null || urlPattern != null) {
-            "waitFor: provide at least one of text / textGone / urlPattern"
+        require(text != null || textGone != null || urlPattern != null || selector != null) {
+            "waitFor: provide text, textGone, urlPattern or selector"
         }
-        val deadline = currentTimeMillis() + timeoutMs.coerceIn(100, 60_000)
-        val esc = { s: String -> s.replace("\\", "\\\\").replace("'", "\\'") }
-        while (true) {
-            val bodyOk = when {
-                text != null -> evaluateJavascript(
-                    "(function(){var b=document.body;return b&&b.innerText.indexOf('${esc(text)}')>=0})()"
-                ).trim() == "true"
-                else -> true
-            }
-            val goneOk = textGone == null || evaluateJavascript(
-                "(function(){var b=document.body;return !(b&&b.innerText.indexOf('${esc(textGone)}')>=0)})()"
-            ).trim() == "true"
-            val urlOk = urlPattern == null || (webView.currentUrl.value ?: "").contains(urlPattern)
-            if (bodyOk && goneOk && urlOk) return
-            if (currentTimeMillis() >= deadline) {
-                throw IllegalStateException("waitFor timeout after ${timeoutMs}ms (text=$text, textGone=$textGone, urlPattern=$urlPattern)")
-            }
-            delay(200)
+        require(state in setOf("attached", "detached", "visible", "hidden")) { "Unknown wait state: $state" }
+        val conditions = buildJsonObject {
+            put("text", text)
+            put("textGone", textGone)
+            put("selector", selector)
+            put("state", state)
         }
+        val timeout = timeoutMs.coerceIn(100, 60_000)
+        val complete = kotlinx.coroutines.withTimeoutOrNull(timeout) {
+            while (true) {
+                val raw = evaluateJavascript("""
+                    (() => {
+                        const c = $conditions;
+                        const text = document.body?.innerText ?? '';
+                        if ((c.text !== null && !text.includes(c.text)) ||
+                            (c.textGone !== null && text.includes(c.textGone))) return 'false';
+                        if (c.selector === null) return 'true';
+                        let node;
+                        try { node = document.querySelector(c.selector); }
+                        catch (_) { return 'invalid selector'; }
+                        if (c.state === 'attached') return String(!!node);
+                        if (c.state === 'detached') return String(!node);
+                        const visible = !!node && node.getClientRects().length > 0 &&
+                            !['hidden', 'collapse'].includes(getComputedStyle(node).visibility);
+                        return String(c.state === 'visible' ? visible : !visible);
+                    })()
+                """.trimIndent()).trim()
+                require(raw != "invalid selector") { "Invalid selector: $selector" }
+                val urlOk = urlPattern == null || (webView.currentUrl.value ?: "").contains(urlPattern)
+                if (raw == "true" && urlOk) return@withTimeoutOrNull
+                delay(100)
+            }
+        }
+        check(complete != null) { "waitFor timed out after ${timeout}ms" }
     }
 
     /**
@@ -322,19 +278,23 @@ class KBPage(val webView: KBWebView) {
             };
         """.trimIndent()
         val arg = attribute?.let(::JsonPrimitive) ?: JsonNull
-        return liveRef(node)?.run(body, arg) ?: run {
-            val key = JsonPrimitive(refid)
-            val response = evaluateJavascript("""
-                (() => {
-                    const node = window.__kb_element_map?.get($key);
-                    if (!node?.isConnected) return '';
-                    const args = [$arg];
-                    return JSON.stringify(function() { $body }.call(node));
-                })()
-            """.trimIndent())
-            if (response.isBlank() || response == "null") throw ElementNotFoundException(refid)
-            Json.parseToJsonElement(response).jsonObject
-        }
+        return runOnNode(node, body, arg)
+    }
+
+    private suspend fun runOnNode(node: AxNode, body: String, vararg args: JsonElement): JsonObject {
+        liveRef(node)?.let { return it.run(body, *args) }
+        val key = JsonPrimitive(node.refid)
+        val arguments = JsonArray(args.toList())
+        val response = evaluateJavascript("""
+            (() => {
+                const node = window.__kb_element_map?.get($key);
+                if (!node?.isConnected) return '';
+                const args = $arguments;
+                return JSON.stringify(function() { $body }.call(node));
+            })()
+        """.trimIndent())
+        if (response.isBlank() || response == "null") throw ElementNotFoundException(node.refid)
+        return Json.parseToJsonElement(response).jsonObject
     }
 
     internal suspend fun fillElement(refid: String, value: String): OperationResult {
@@ -384,31 +344,39 @@ class KBPage(val webView: KBWebView) {
     suspend fun click(refid: String): OperationResult {
         val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
         val ref = liveRef(node)
-        if (ref != null) {
-            val point = ref.point()
-            point["reason"]?.jsonPrimitive?.contentOrNull?.let { return OperationResult.Failure("click", it) }
-            val x = point.getValue("x").jsonPrimitive.double
-            val y = point.getValue("y").jsonPrimitive.double
-            ref.mouse("mouseMoved", x, y)
-            val current = ref.point(scroll = false)
-            current["reason"]?.jsonPrimitive?.contentOrNull?.let { return OperationResult.Failure("click", it) }
-            if (current.getValue("x").jsonPrimitive.double != x || current.getValue("y").jsonPrimitive.double != y) {
-                return OperationResult.Failure("click", "target moved after pointer hover; retry the click")
-            }
-            ref.mouse("mousePressed", x, y)
-            ref.mouse("mouseReleased", x, y)
-            return OperationResult.Success("click", detail = "checked hit target and dispatched browser input")
+        val point = pointerTarget(node, ref)
+        point.reason()?.let { return OperationResult.Failure("click", it) }
+        if (ref == null) {
+            performClickByCoordinates(webView, point.coordinate("documentX").toInt(), point.coordinate("documentY").toInt(), null)
+            return OperationResult.Acknowledged
         }
-        val popup = findPopupForNode(node)
-        val popupSelector = popup?.selector
-        val viewportCoords = performClickByCoordinates(webView, node.centerX, node.centerY, popupSelector)
-        delay(200)
-        return if (viewportCoords != null) {
-            verifyClickAtViewport(viewportCoords.first, viewportCoords.second, node)
-        } else {
-            verifyClickAt(node.centerX, node.centerY, node)
+
+        val input = CdpInput(debug)
+        val x = point.coordinate("x")
+        val y = point.coordinate("y")
+        if (input.mouse("mouseMoved", x, y)) return pointerDialog("click")
+        val current = pointerTarget(node, ref, scroll = false)
+        current.reason()?.let { return OperationResult.Failure("click", it) }
+        if (current.coordinate("x") != x || current.coordinate("y") != y) {
+            return OperationResult.Failure("click", "target moved after pointer hover; retry the click")
         }
+        if (input.mouse("mousePressed", x, y) || input.mouse("mouseReleased", x, y)) return pointerDialog("click")
+        return OperationResult.Success("click", detail = "checked hit target and dispatched browser input")
     }
+
+    private suspend fun pointerTarget(
+        node: AxNode, ref: LiveRef?, scroll: Boolean = true, requireEnabled: Boolean = true
+    ): JsonObject {
+        val point = ref?.point(scroll, requireEnabled)
+            ?: runOnNode(node, pointerPoint(false), JsonPrimitive(scroll), JsonPrimitive(requireEnabled))
+        if (point["detached"]?.jsonPrimitive?.booleanOrNull == true) throw ElementNotFoundException(node.refid)
+        return point
+    }
+
+    private fun JsonObject.reason() = get("reason")?.jsonPrimitive?.contentOrNull
+    private fun JsonObject.coordinate(key: String) = getValue(key).jsonPrimitive.double
+    private fun pointerDialog(action: String) =
+        OperationResult.Success(action, verified = false, detail = "JavaScript dialog opened; respond with browser_act dialog")
 
     /**
      * Clicks the element with the specified [refid] using JS-based interaction.
@@ -430,14 +398,10 @@ class KBPage(val webView: KBWebView) {
     suspend fun hover(refid: String) {
         val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
         val ref = liveRef(node)
-        if (ref != null) {
-            val point = ref.point(requireEnabled = false)
-            point["reason"]?.jsonPrimitive?.contentOrNull?.let { error(it) }
-            ref.mouse("mouseMoved", point.getValue("x").jsonPrimitive.double, point.getValue("y").jsonPrimitive.double)
-            return
-        }
-        val popup = findPopupForNode(node)
-        performHoverByCoordinates(webView, node.centerX, node.centerY, popup?.selector)
+        val point = pointerTarget(node, ref, requireEnabled = false)
+        point.reason()?.let { error(it) }
+        if (ref != null) CdpInput(debug).mouse("mouseMoved", point.coordinate("x"), point.coordinate("y"))
+        else performHoverByCoordinates(webView, point.coordinate("documentX").toInt(), point.coordinate("documentY").toInt(), null)
     }
 
     /**
@@ -457,36 +421,26 @@ class KBPage(val webView: KBWebView) {
      */
     suspend fun scroll(refid: String, deltaX: Int, deltaY: Int): OperationResult {
         val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
-        liveRef(node)?.let { ref ->
-            val point = ref.point(requireEnabled = false)
-            point["reason"]?.jsonPrimitive?.contentOrNull?.let { return OperationResult.Failure("scroll", it) }
-            val position = """
-                const positions = [];
-                for (let el = this; el; el = el.parentElement) positions.push([el.scrollLeft, el.scrollTop]);
-                const win = this.ownerDocument.defaultView;
-                positions.push([win.scrollX, win.scrollY]);
-                return { positions };
-            """.trimIndent()
-            val before = ref.run(position)
-            ref.mouse("mouseWheel", point.getValue("x").jsonPrimitive.double, point.getValue("y").jsonPrimitive.double, deltaX, deltaY)
-            delay(300)
-            val after = ref.run(position)
-            return if (before != after) OperationResult.Success("scroll", detail = "scroll position changed")
-            else OperationResult.Failure("scroll", "scroll position did not change")
-        }
-        val scrollTopBefore = evaluateJavascript(
-            "(function(){var e=document.querySelector('${node.selector.replace("'", "\\'")}');return String(e?e.scrollTop:window.scrollY)})()"
-        ).trim().toDoubleOrNull() ?: 0.0
-        scrollByCoordinates(node.centerX, node.centerY, deltaX, deltaY)
-        delay(300)
-        val scrollTopAfter = evaluateJavascript(
-            "(function(){var e=document.querySelector('${node.selector.replace("'", "\\'")}');return String(e?e.scrollTop:window.scrollY)})()"
-        ).trim().toDoubleOrNull() ?: 0.0
-        return if (scrollTopAfter != scrollTopBefore) {
-            OperationResult.Success("scroll", detail = "scrollTop: $scrollTopBefore → $scrollTopAfter")
-        } else {
-            OperationResult.Failure("scroll", "scrollTop unchanged ($scrollTopBefore)")
-        }
+        val result = runOnNode(node, SCROLL_BY, JsonPrimitive(deltaX), JsonPrimitive(deltaY))
+        return scrollResult(result)
+    }
+
+    /** Scrolls the main document without scrolling any nested container. */
+    suspend fun scrollPage(deltaX: Int, deltaY: Int): OperationResult {
+        val result = evaluateJavascript("""
+            (() => {
+                const args = [$deltaX, $deltaY];
+                return JSON.stringify(function() { $SCROLL_BY }.call(document.scrollingElement));
+            })()
+        """.trimIndent())
+        return scrollResult(Json.parseToJsonElement(result).jsonObject)
+    }
+
+    private fun scrollResult(result: JsonObject): OperationResult {
+        val dx = result.getValue("dx").jsonPrimitive.double
+        val dy = result.getValue("dy").jsonPrimitive.double
+        val status = if (dx == 0.0 && dy == 0.0) "unchanged" else "scrolled"
+        return OperationResult.Success("scroll", detail = "$status dx=$dx dy=$dy")
     }
 
     /**
@@ -504,37 +458,54 @@ class KBPage(val webView: KBWebView) {
      *
      * @throws ElementNotFoundException if start or end refid is not found in the cache
      */
-    suspend fun drag(startRefid: String, endRefid: String) {
+    suspend fun drag(startRefid: String, endRefid: String): OperationResult {
         val startNode = nodeCache[startRefid] ?: throw ElementNotFoundException(startRefid)
         val endNode = nodeCache[endRefid] ?: throw ElementNotFoundException(endRefid)
         val startRef = liveRef(startNode)
         val endRef = liveRef(endNode)
-        if (startRef != null && endRef != null) {
-            val origin = startRef.point()
-            origin["reason"]?.jsonPrimitive?.contentOrNull?.let { error(it) }
-            val target = endRef.point(scroll = false)
-            target["reason"]?.jsonPrimitive?.contentOrNull?.let { error(it) }
-            val x = origin.getValue("x").jsonPrimitive.double
-            val y = origin.getValue("y").jsonPrimitive.double
-            val endX = target.getValue("x").jsonPrimitive.double
-            val endY = target.getValue("y").jsonPrimitive.double
-            startRef.mouse("mouseMoved", x, y)
-            startRef.mouse("mousePressed", x, y)
-            var currentX = x
-            var currentY = y
-            try {
-                for (step in 1..12) {
-                    currentX = x + (endX - x) * step / 12
-                    currentY = y + (endY - y) * step / 12
-                    startRef.mouse("mouseMoved", currentX, currentY, dragging = true)
-                    delay(15)
-                }
-            } finally {
-                withContext(kotlinx.coroutines.NonCancellable) { startRef.mouse("mouseReleased", currentX, currentY) }
-            }
-            return
+        val origin = pointerTarget(startNode, startRef)
+        origin.reason()?.let { return OperationResult.Failure("drag", it) }
+        val target = pointerTarget(endNode, endRef, scroll = false)
+        target.reason()?.let { return OperationResult.Failure("drag", it) }
+        if (startRef == null || endRef == null) {
+            dragByCoordinates(
+                origin.coordinate("documentX").toInt(), origin.coordinate("documentY").toInt(),
+                target.coordinate("documentX").toInt(), target.coordinate("documentY").toInt()
+            )
+            return OperationResult.Acknowledged
         }
-        dragByCoordinates(startNode.centerX, startNode.centerY, endNode.centerX, endNode.centerY)
+
+        val input = CdpInput(debug)
+        val x = origin.coordinate("x")
+        val y = origin.coordinate("y")
+        val endX = target.coordinate("x")
+        val endY = target.coordinate("y")
+        if (input.mouse("mouseMoved", x, y)) return pointerDialog("drag")
+        val current = pointerTarget(startNode, startRef, scroll = false)
+        current.reason()?.let { return OperationResult.Failure("drag", it) }
+        if (current.coordinate("x") != x || current.coordinate("y") != y) {
+            return OperationResult.Failure("drag", "source moved after pointer hover; retry the drag")
+        }
+        if (input.mouse("mousePressed", x, y)) return pointerDialog("drag")
+        var currentX = x
+        var currentY = y
+        var dialogOpened = false
+        try {
+            for (step in 1..12) {
+                currentX = x + (endX - x) * step / 12
+                currentY = y + (endY - y) * step / 12
+                dialogOpened = input.mouse("mouseMoved", currentX, currentY, dragging = true)
+                if (dialogOpened) break
+                delay(15)
+            }
+        } finally {
+            if (!dialogOpened) {
+                dialogOpened = withContext(kotlinx.coroutines.NonCancellable) {
+                    input.mouse("mouseReleased", currentX, currentY)
+                }
+            }
+        }
+        return if (dialogOpened) pointerDialog("drag") else OperationResult.Acknowledged
     }
 
     /**
@@ -549,13 +520,8 @@ class KBPage(val webView: KBWebView) {
     }
 
     suspend fun clickByCoordinates(x: Int, y: Int): OperationResult {
-        val viewportCoords = performClickByCoordinates(webView, x, y, null)
-        delay(200)
-        return if (viewportCoords != null) {
-            verifyClickAtViewport(viewportCoords.first, viewportCoords.second, null)
-        } else {
-            verifyClickAt(x, y, null)
-        }
+        performClickByCoordinates(webView, x, y, null)
+        return OperationResult.Acknowledged
     }
 
     suspend fun hoverByCoordinates(x: Int, y: Int) {
@@ -563,31 +529,35 @@ class KBPage(val webView: KBWebView) {
     }
 
     suspend fun scrollByCoordinates(x: Int, y: Int, deltaX: Int, deltaY: Int): OperationResult {
-        // Read scroll position: walk up from element at coords to find scroll container
-        val readScrollJs = """
-            (function() {
-                var vx = $x - window.scrollX, vy = $y - window.scrollY;
-                var el = document.elementFromPoint(vx, vy);
-                while (el) {
-                    if (el.scrollHeight > el.clientHeight) return String(el.scrollTop);
-                    el = el.parentElement;
-                }
-                return String(window.scrollY);
-            })()
-        """.trimIndent()
-        val scrollBefore = evaluateJavascript(readScrollJs).trim().toDoubleOrNull() ?: 0.0
         performScrollByCoordinates(webView, x, y, deltaX, deltaY)
-        delay(300)
-        val scrollAfter = evaluateJavascript(readScrollJs).trim().toDoubleOrNull() ?: 0.0
-        return if (scrollAfter != scrollBefore) {
-            OperationResult.Success("scroll", detail = "scroll: $scrollBefore → $scrollAfter")
-        } else {
-            OperationResult.Failure("scroll", "scroll position unchanged ($scrollBefore)")
-        }
+        return OperationResult.Acknowledged
     }
 
     suspend fun dragByCoordinates(startX: Int, startY: Int, endX: Int, endY: Int) {
         performDragByCoordinates(webView, startX, startY, endX, endY)
+    }
+
+    private suspend fun focusElement(refid: String) {
+        val node = nodeCache[refid] ?: throw ElementNotFoundException(refid)
+        val result = runOnNode(node, """
+            if (this.matches(':disabled')) return { focused: false };
+            this.focus();
+            let active = this.ownerDocument.activeElement;
+            while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+            return { focused: active === this || this.contains(active) };
+        """.trimIndent())
+        check(result["focused"]?.jsonPrimitive?.booleanOrNull == true) { "Could not focus $refid" }
+    }
+
+    internal suspend fun typeElement(refid: String, text: String, delayMs: Int) {
+        require(delayMs >= 0) { "delayMs must be nonnegative" }
+        focusElement(refid)
+        CdpInput(debug).type(text, delayMs)
+    }
+
+    internal suspend fun pressInput(chord: String, refid: String?) {
+        if (refid != null) focusElement(refid)
+        CdpInput(debug).press(chord)
     }
 
     suspend fun press(key: KeyboardKey) {
@@ -603,10 +573,7 @@ class KBPage(val webView: KBWebView) {
     }
 
     suspend fun type(text: String) {
-        for (char in text) {
-            typeChar(char)
-            kotlinx.coroutines.delay(Random.nextLong(30, 150))
-        }
+        for (char in text) typeChar(char)
     }
 
     /**
@@ -651,10 +618,9 @@ class KBPage(val webView: KBWebView) {
 
     /**
      * Locks/unlocks user interaction.
-     * locked=true: overlays an AWT interception layer on the browser that blocks user
-     * mouse/keyboard input and shows the mouse trail.
-     * locked=false: removes the interception layer and restores user interaction.
-     * Automation (CDP) is unaffected. JVM only; no-op on Android/iOS.
+     * In desktop OSR, locking shows the automation overlay and blocks user input in
+     * the browser. CDP automation can continue. The user can unlock with the takeover
+     * button. Desktop hosts can use the callback overload to pause their automation.
      */
     fun setInteractionLocked(locked: Boolean) {
         setInteractionLockedNative(webView, locked)
@@ -763,131 +729,11 @@ class KBPage(val webView: KBWebView) {
         webView.destroy()
     }
 
-    private suspend fun verifyClickAtViewport(vx: Int, vy: Int, targetNode: AxNode?): OperationResult {
-        val targetId = targetNode?.id ?: ""
-        val targetTag = targetNode?.tagName ?: ""
-
-        val cdpResult = verifyElementAtCdp(webView, vx, vy)
-        val result = if (cdpResult != null && cdpResult != "NO_ELEMENT") {
-            cdpResult.trim()
-        } else if (cdpResult == "NO_ELEMENT") {
-            "NO_ELEMENT"
-        } else {
-            val js = """
-                (function() {
-                    var el = document.elementFromPoint($vx, $vy);
-                    if (!el) return 'NO_ELEMENT';
-                    var tag = el.tagName.toLowerCase();
-                    var id = el.id || '';
-                    var matched = false;
-                    var cur = el;
-                    for (var i = 0; i < 8 && cur; i++) {
-                        ${if (targetId.isNotEmpty()) "if (cur.id === '$targetId') { matched = true; break; }" else ""}
-                        ${if (targetTag.isNotEmpty()) "if (cur.tagName.toLowerCase() === '$targetTag') { matched = true; break; }" else ""}
-                        cur = cur.parentElement;
-                    }
-                    return JSON.stringify({tag: tag, id: id, matched: matched});
-                })()
-            """.trimIndent()
-            evaluateJavascript(js).trim()
-        }
-
-        if (result == "NO_ELEMENT") {
-            return OperationResult.Failure("click", "no element at viewport coords")
-        }
-
-        return try {
-            val jsonObj = kotlinx.serialization.json.Json.parseToJsonElement(result)
-                .let { it as kotlinx.serialization.json.JsonObject }
-            val elId = jsonObj["id"]?.let { (it as kotlinx.serialization.json.JsonPrimitive).content } ?: ""
-            val elTag = jsonObj["tag"]?.let { (it as kotlinx.serialization.json.JsonPrimitive).content } ?: ""
-            val jsMatched = jsonObj["matched"]?.let {
-                it as kotlinx.serialization.json.JsonPrimitive
-            }?.content?.toBoolean()
-            val matched = jsMatched ?: ((elId.isNotEmpty() && elId == targetId) || (elTag.isNotEmpty() && elTag == targetTag))
-
-            if (matched) {
-                val detail = if (elId.isNotEmpty()) "hit #$elId" else "hit <$elTag>"
-                OperationResult.Success("click", detail = detail)
-            } else if (targetNode == null) {
-                val detail = if (elId.isNotEmpty()) "hit #$elId" else "hit <$elTag>"
-                OperationResult.Success("click", verified = false, detail = detail)
-            } else {
-                val hitDesc = if (elId.isNotEmpty()) "#$elId" else "<$elTag>"
-                val expectedDesc = if (targetId.isNotEmpty()) "#$targetId"
-                    else if (targetTag.isNotEmpty()) "<$targetTag>" else "($vx,$vy)"
-                OperationResult.Failure("click",
-                    "hit $hitDesc, expected $expectedDesc (occluded?)")
-            }
-        } catch (e: Exception) {
-            OperationResult.Success("click", verified = false)
-        }
-    }
-
-    /**
-     * Verifies whether a coordinate click hit the target element.
-     * Uses read-only JS APIs (elementFromPoint), so it carries zero anti-bot detection risk.
-     *
-     * @param docX document X coordinate
-     * @param docY document Y coordinate
-     * @param targetNode target AxNode (optional; enables more precise matching)
-     */
-    private suspend fun verifyClickAt(docX: Int, docY: Int, targetNode: AxNode?): OperationResult {
-        val targetId = targetNode?.id ?: ""
-        val targetTag = targetNode?.tagName ?: ""
-
-        val js = """
-            (function() {
-                var scrollX = window.scrollX, scrollY = window.scrollY;
-                var vx = $docX - scrollX, vy = $docY - scrollY;
-                var el = document.elementFromPoint(vx, vy);
-                while (el && el.shadowRoot) {
-                    el = el.shadowRoot.elementFromPoint(vx, vy) || el;
-                }
-                if (!el) return 'NO_ELEMENT';
-                var tag = el.tagName.toLowerCase();
-                var id = el.id || '';
-                var matched = false;
-                var cur = el;
-                for (var i = 0; i < 8 && cur; i++) {
-                    ${if (targetId.isNotEmpty()) "if (cur.id === '$targetId') { matched = true; break; }" else ""}
-                    ${if (targetTag.isNotEmpty()) "if (cur.tagName.toLowerCase() === '$targetTag') { matched = true; break; }" else ""}
-                    cur = cur.parentElement;
-                }
-                return JSON.stringify({tag: tag, id: id, matched: matched});
-            })()
-        """.trimIndent()
-
-        val result = evaluateJavascript(js).trim()
-        if (result == "NO_ELEMENT") {
-            return OperationResult.Failure("click", "no element at viewport coords")
-        }
-
-        return try {
-            val jsonObj = kotlinx.serialization.json.Json.parseToJsonElement(result)
-                .let { it as kotlinx.serialization.json.JsonObject }
-            val matched = jsonObj["matched"]?.let {
-                it as kotlinx.serialization.json.JsonPrimitive
-            }?.content?.toBoolean() ?: false
-            val elId = jsonObj["id"]?.let { (it as kotlinx.serialization.json.JsonPrimitive).content } ?: ""
-            val elTag = jsonObj["tag"]?.let { (it as kotlinx.serialization.json.JsonPrimitive).content } ?: ""
-
-            if (matched) {
-                val detail = if (elId.isNotEmpty()) "hit #$elId" else "hit <$elTag>"
-                OperationResult.Success("click", detail = detail)
-            } else if (targetNode == null) {
-                // No target info — can't verify identity, just confirm element exists
-                val detail = if (elId.isNotEmpty()) "hit #$elId" else "hit <$elTag>"
-                OperationResult.Success("click", verified = false, detail = detail)
-            } else {
-                val hitDesc = if (elId.isNotEmpty()) "#$elId" else "<$elTag>"
-                val expectedDesc = if (targetId.isNotEmpty()) "#$targetId"
-                    else if (targetTag.isNotEmpty()) "<$targetTag>" else "($docX,$docY)"
-                OperationResult.Failure("click",
-                    "hit $hitDesc, expected $expectedDesc (occluded?)")
-            }
-        } catch (e: Exception) {
-            OperationResult.Success("click", verified = false)
-        }
-    }
 }
+
+private val SCROLL_BY = """
+    const beforeX = this.scrollLeft;
+    const beforeY = this.scrollTop;
+    this.scrollBy({ left: args[0], top: args[1], behavior: 'instant' });
+    return { dx: this.scrollLeft - beforeX, dy: this.scrollTop - beforeY };
+""".trimIndent()

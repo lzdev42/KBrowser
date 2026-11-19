@@ -11,7 +11,7 @@ import java.util.WeakHashMap
 import java.util.concurrent.TimeUnit
 
 /** Fetches the AX hierarchy and enriches DOM-backed nodes with viewport and locator metadata. */
-object KBCefAxTreeFetcher {
+internal object KBCefAxTreeFetcher {
 
     private const val TIMEOUT_SEC = 15L
     private const val BOX_TIMEOUT_SEC = 5L
@@ -165,6 +165,8 @@ object KBCefAxTreeFetcher {
                     selector, interaction: action, hint, hiddenType, hiddenChecked,
                     label: action ? (this.innerText || this.getAttribute('aria-label') || '').trim().slice(0, 100) : '',
                     blocked: !!blocked,
+                    scrollable: (/(auto|scroll|overlay)/.test(css.overflowY) && this.scrollHeight > this.clientHeight) ||
+                        (/(auto|scroll|overlay)/.test(css.overflowX) && this.scrollWidth > this.clientWidth),
                     x: rect.x + win.scrollX, y: rect.y + win.scrollY, width: rect.width, height: rect.height
                 };
             }
@@ -231,6 +233,7 @@ object KBCefAxTreeFetcher {
                 } catch (_: Exception) { null }
                 val state = sem.state.toMutableMap()
                 dom?.get("interaction")?.jsonPrimitive?.contentOrNull?.let { state["interaction"] = it }
+                if (dom?.get("scrollable")?.jsonPrimitive?.booleanOrNull == true) state["scrollable"] = "true"
                 dom?.get("hiddenChecked")?.jsonPrimitive?.contentOrNull?.let { state["checked"] = it }
                 val role = if (sem.role == "LabelText" || sem.role == "generic") {
                     dom?.get("hiddenType")?.jsonPrimitive?.contentOrNull ?: sem.role

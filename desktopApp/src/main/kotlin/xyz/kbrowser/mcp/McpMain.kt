@@ -20,6 +20,7 @@ import xyz.kbrowser.toolcall.BrowserToolSession
 import xyz.kbrowser.toolcall.BrowserTools
 import xyz.kbrowser.toolcall.ToolContent
 import xyz.kbrowser.toolcall.ToolResult
+import xyz.kbrowser.toolcall.ToolSpec
 import xyz.kbrowser.toolcall.ToolTabInfo
 import xyz.kbrowser.webview.KBPage
 import xyz.kbrowser.webview.KBrowser
@@ -76,7 +77,7 @@ fun main() = runBlocking {
     val reader = java.io.BufferedReader(java.io.InputStreamReader(System.`in`, Charsets.UTF_8))
     for (line in reader.lines()) {
         if (line.isBlank()) continue
-        val response = McpTransport.handle(line, tools)
+        val response = McpTransport.handle(line, tools, session)
         if (response != null) {
             protocolOut.write((response + "\n").toByteArray(Charsets.UTF_8))
             protocolOut.flush()
@@ -182,11 +183,15 @@ private class DemoTabSession(private val appScope: CoroutineScope) : BrowserTool
 }
 
 /** Pure JSON-RPC transport: no business logic. */
-object McpTransport {
+private object McpTransport {
+    // Demo regression probes read fixture state directly. Host registries use BrowserTools.
+    private val evalSpec = ToolSpec("browser_eval", "Evaluate JavaScript for Demo regression tests.", json.parseToJsonElement(
+        """{"type":"object","properties":{"expression":{"type":"string"},"pageId":{"type":"string"}},"required":["expression"]}"""
+    ).jsonObject)
     private val callMutex = Mutex() // serializes tool calls: KBPage ops are not safe to interleave
 
     /** Returns null for notifications (no id), a JSON string response otherwise. */
-    suspend fun handle(line: String, tools: BrowserTools): String? {
+    suspend fun handle(line: String, tools: BrowserTools, session: DemoTabSession): String? {
         val msg = try { json.parseToJsonElement(line).jsonObject } catch (t: Throwable) {
             return error(null, -32700, "parse error: ${t.message}")
         }
@@ -208,7 +213,7 @@ object McpTransport {
                 "ping" -> JsonObject(emptyMap())
                 "tools/list" -> buildJsonObject {
                     put("tools", kotlinx.serialization.json.buildJsonArray {
-                        tools.listSpecs().forEach { s ->
+                        (tools.listSpecs() + evalSpec).forEach { s ->
                             add(buildJsonObject {
                                 put("name", s.name)
                                 put("description", s.description)
@@ -221,7 +226,9 @@ object McpTransport {
                     val name = params["name"]?.jsonPrimitive?.content
                         ?: throw IllegalArgumentException("name is required")
                     val args = params["arguments"]?.jsonObject ?: JsonObject(emptyMap())
-                    val r: ToolResult = callMutex.withLock { tools.call(name, args) } // serialize tool calls
+                    val r = callMutex.withLock {
+                        if (name == evalSpec.name) evaluateFixture(session, args) else tools.call(name, args)
+                    }
                     buildJsonObject {
                         put("content", kotlinx.serialization.json.buildJsonArray {
                             r.content.forEach { c ->
@@ -248,6 +255,15 @@ object McpTransport {
             put("id", id)
             put("result", result)
         }.let { json.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), it) }
+    }
+
+    private suspend fun evaluateFixture(session: DemoTabSession, args: JsonObject): ToolResult {
+        val expression = args["expression"]?.jsonPrimitive?.content
+            ?: error("expression is required")
+        val raw = session.resolve(args["pageId"]?.jsonPrimitive?.content).evaluateJavascript(expression).trim()
+        val value = runCatching { json.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonPrimitive }
+            .getOrNull()?.takeIf { it.isString }?.content ?: raw
+        return ToolResult(listOf(ToolContent.Text(value.take(80_000))))
     }
 
     private fun error(id: kotlinx.serialization.json.JsonElement?, code: Int, message: String): String =

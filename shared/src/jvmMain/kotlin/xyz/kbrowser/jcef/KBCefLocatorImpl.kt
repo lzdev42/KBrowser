@@ -19,7 +19,7 @@ import java.util.concurrent.TimeoutException
  * - Semantic (Role/Text/Label/Placeholder/AltText/Title/TestId):
  *   Accessibility.getFullAXTree → property filtering → DOM.getBoxModel
  */
-object KBCefLocatorImpl {
+internal object KBCefLocatorImpl {
 
     private const val QUERY_TIMEOUT_SEC = 30L
     private const val CDP_CALL_TIMEOUT_SEC = 5L

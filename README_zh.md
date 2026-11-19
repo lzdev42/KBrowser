@@ -34,7 +34,7 @@
 
 ```toml
 [versions]
-kbrowser = "0.1.0-alpha46"
+kbrowser = "0.2.0"
 
 [libraries]
 kbrowser = { module = "io.github.lzdev42:kbrowser", version.ref = "kbrowser" }
@@ -78,6 +78,8 @@ org.gradle.java.home=/Users/yourname/Library/Java/JavaVirtualMachines/jbrsdk_jce
 > `compose.desktop.application.javaHome` 只影响 `:run` 单个任务，覆盖不到 daemon 和其他 `JavaExec` 任务，不推荐。`nativeDistributions`（DMG/MSI/DEB）打包时自带 JBR，分发应用自包含，无需上述配置。
 >
 > **验证**：`ps -o comm= -p $(jps | grep GradleDaemon | awk '{print $1}')` 显示 JBR 路径即生效。
+
+**启用桌面自动化**：用上面的 JVM 参数启动应用，调用 `KBrowser.initializeConfig(..., useOsr = true)` 和 `initializeKBrowser()`，再使用 `KBrowser.newPage()` 和 `KBPage`。需要诊断或处理原生 JS 对话框时，先调用 `page.debug.enable()`。 `-Dkbrowser.jcef.remote=true` 只选择 OSR 的进程模式，SDK 自动化走进程内 JCEF，不需要远程调试端口。完整步骤见 [桌面自动化设置](docs/Desktop_Automation.md)。
 
 ### 3. 初始化引擎（OSR 用法）
 
@@ -210,7 +212,7 @@ fun main() = ComposeViewport {
 
 ### AI Agent 工具层
 
-给 AI agent 用？不用把几十个 API 暴露给模型——[`BrowserTools`](docs/AI_Tools.md) 把自动化能力收敛为 **7 个工具**（navigate / snapshot / act / observe / tabs / eval），refid 句柄 + 遮挡自动降级 + 错误即数据。宿主内嵌注册（`listSpecs()` + `call()`），详见 [AI_Tools.md](docs/AI_Tools.md)。demo 里另带一个 MCP stdio 模式，但它是**调试后门**（用 AI 助手调试 KBrowser 本身用的），不是库功能。
+给 AI agent 用？不用把几十个 API 暴露给模型——[`BrowserTools`](docs/AI_Tools.md) 把自动化能力收敛为 **7 个工具**（navigate / navigate_back / snapshot / act / get / observe / tabs），refid 句柄 + 遮挡自动降级 + 错误即数据。宿主内嵌注册（`listSpecs()` + `call()`），详见 [AI_Tools.md](docs/AI_Tools.md)。demo 里另带一个 MCP stdio 模式，但它是**调试后门**（用 AI 助手调试 KBrowser 本身用的），不是库功能。
 
 ---
 
@@ -249,7 +251,7 @@ fun main() = ComposeViewport {
 
 ## 后台自动化 Page（JVM Desktop）
 
-JCEF 默认以 OSR 离屏渲染（共享内存零拷贝），不依赖任何窗口，因此 KBrowser 只有一个 page 创建 API，不区分"有头/无头"：
+桌面 JCEF 默认使用 OSR。macOS 使用本地离屏 JCEF 以支持原生 JavaScript 弹窗应答，其他桌面平台默认使用远程 OSR。挂载显示和离屏页面共用同一个创建 API。
 
 - **不传 viewport**：page 挂载到 `KBWebView` Composable 显示，尺寸由 Compose `modifier` 决定。
 - **传 viewport**（如 1280×720）：page 不挂任何 UI，固定尺寸离屏渲染，用于后台自动化。
