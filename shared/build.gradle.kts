@@ -74,9 +74,16 @@ kotlin {
         }
     }
 
+    val compileSdkSpec = libs.versions.android.compileSdk.get()
     androidLibrary {
         namespace = "xyz.kbrowser.shared"
-        compileSdk = libs.versions.android.compileSdk.get().toInt()
+        val compileSdkMajor = compileSdkSpec.substringBefore('.').toInt()
+        val compileSdkMinorNum = if (compileSdkSpec.contains('.')) compileSdkSpec.substringAfter('.').toInt() else 0
+        compileSdk {
+            version = release(compileSdkMajor) {
+                minorApiLevel = compileSdkMinorNum
+            }
+        }
         minSdk = libs.versions.android.minSdk.get().toInt()
 
         compilerOptions {

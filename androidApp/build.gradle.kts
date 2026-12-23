@@ -20,9 +20,16 @@ dependencies {
     debugImplementation(libs.compose.uiTooling)
 }
 
+val compileSdkSpec = libs.versions.android.compileSdk.get()
+val compileSdkMajor = compileSdkSpec.substringBefore('.').toInt()
+val compileSdkMinorNum = if (compileSdkSpec.contains('.')) compileSdkSpec.substringAfter('.').toInt() else 0
+
 android {
     namespace = "xyz.kbrowser"
-    compileSdk = libs.versions.android.compileSdk.get().toInt()
+    compileSdk = compileSdkMajor
+    if (compileSdkSpec.contains('.')) {
+        compileSdkMinor = compileSdkMinorNum
+    }
 
     defaultConfig {
         applicationId = "xyz.kbrowser"
