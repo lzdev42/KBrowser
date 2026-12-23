@@ -34,7 +34,7 @@ In `gradle/libs.versions.toml`:
 
 ```toml
 [versions]
-kbrowser = "0.2.4"
+kbrowser = "0.2.5"
 
 [libraries]
 kbrowser = { module = "io.github.lzdev42:kbrowser", version.ref = "kbrowser" }

@@ -1868,11 +1868,42 @@ actual fun KBWebView(
     ) {
         SwingPanel(
             factory = {
-                jvmWebView.browser.getComponent()
+                val component = jvmWebView.browser.getComponent()
+                // Compose Multiplatform 1.13.0 calls disableDoubleBuffering() in the
+                // ComposeWindow constructor ("To reduce memory use"), setting
+                // isDoubleBuffered = false on the root pane and content pane. The OSR
+                // paint handler requests its dirty region on the root pane, so the
+                // repaint walk finds no double-buffered ancestor and falls back to
+                // painting straight to the screen Graphics, exposing the OSR frame's
+                // clear-then-draw transient as flicker. Restore double buffering once
+                // the component is shown in a window.
+                component.addHierarchyListener { event ->
+                    if (event.changeFlags and java.awt.event.HierarchyEvent.SHOWING_CHANGED.toLong() != 0L &&
+                        component.isShowing
+                    ) {
+                        restoreRootDoubleBuffering(component)
+                    }
+                }
+                component
             },
             modifier = Modifier.fillMaxSize()
         )
     }
+}
+
+/**
+ * Restores double buffering on the Swing window's root pane, undoing Compose
+ * Multiplatform 1.13.0's disableDoubleBuffering(). Idempotent; safe to call from
+ * any thread.
+ */
+private fun restoreRootDoubleBuffering(component: java.awt.Component) {
+    val action = Runnable {
+        val rootPane = javax.swing.SwingUtilities.getRootPane(component) ?: return@Runnable
+        if (!rootPane.isDoubleBuffered) rootPane.isDoubleBuffered = true
+        val content = rootPane.contentPane
+        if (content is javax.swing.JComponent && !content.isDoubleBuffered) content.isDoubleBuffered = true
+    }
+    if (javax.swing.SwingUtilities.isEventDispatchThread()) action.run() else javax.swing.SwingUtilities.invokeLater(action)
 }
 
 @Composable
