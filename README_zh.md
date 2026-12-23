@@ -34,7 +34,7 @@
 
 ```toml
 [versions]
-kbrowser = "0.2.2"
+kbrowser = "0.2.3"
 
 [libraries]
 kbrowser = { module = "io.github.lzdev42:kbrowser", version.ref = "kbrowser" }

@@ -172,7 +172,7 @@ PDF export waits for the document load, fonts, images, and the SVGs in standard 
 
 `KBPage` is the coroutine-based desktop JVM automation API. Create it with `KBrowser.newPage()`. Use [KBWebView](#2-kbwebview--ui-component-layer) to host web content on mobile.
 
-Run `./gradlew :desktopApp:verifyDesktopSdk :desktopApp:verifyDesktopSdkWindowed` with a JCEF-enabled JBR to verify both render modes. The windowed task requires a desktop and opens a test window. On JVM, the read-only `JvmWebView.isOSR` reports the actual render mode, including startup fallback. The remote JCEF switch controls the process mode and is available with OSR. The Demo MCP server is an optional AI test harness.
+Run `./gradlew :desktopApp:verifyDesktopSdk :desktopApp:verifyDesktopSdkWindowed` with a JCEF-enabled JBR to verify both render modes. The windowed task requires a desktop and opens a test window. On JVM, the read-only `page.isOSR` (KBrowser 0.2.3+) reports the actual render mode, including startup fallback. The remote JCEF switch controls the process mode and is available with OSR. The Demo MCP server is an optional AI test harness.
 
 ### Properties
 

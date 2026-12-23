@@ -191,7 +191,7 @@ private class KbUIDelegate(
     }
 }
 
-class IosWebView(
+internal class IosWebView(
     private val initialUrl: String?,
     val profile: KBProfile?,
     private val viewportWidth: Int? = null,
@@ -863,6 +863,8 @@ private fun keyToJsKeyCode(key: KeyboardKey): String = when (key) {
 }
 
 internal actual fun performGlobalShutdown() {}
+
+internal actual fun isOSRNative(webView: KBWebView): Boolean = false
 
 internal actual suspend fun fetchAxTreeNative(webView: KBWebView): AxTreeData? = null
 

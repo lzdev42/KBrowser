@@ -237,7 +237,7 @@ Demo transport 提供 `browser_eval` 给回归脚本读取测试页面状态。�
 
 ## 桌面 SDK 验收
 
-使用带 JCEF 的 JetBrains Runtime，从仓库根目录执行。两项任务分别运行离屏 OSR 和挂载窗口的非 OSR，断言实际的 `JvmWebView.isOSR`，再直接调用 `KBrowser.newPage()` 和 `KBPage` 验证整页、浮窗、加载更多列表的独立滚动，以及实时读取、遮挡、原生确认框应答和 PNG 截图。
+使用带 JCEF 的 JetBrains Runtime，从仓库根目录执行。两项任务分别运行离屏 OSR 和挂载窗口的非 OSR，断言实际的 `page.isOSR` (KBrowser 0.2.3+)，再直接调用 `KBrowser.newPage()` 和 `KBPage` 验证整页、浮窗、加载更多列表的独立滚动，以及实时读取、遮挡、原生确认框应答和 PNG 截图。
 
 ```bash
 ./gradlew :desktopApp:verifyDesktopSdk :desktopApp:verifyDesktopSdkWindowed

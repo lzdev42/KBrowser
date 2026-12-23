@@ -170,7 +170,7 @@ PDF 导出会等待页面加载、字体、图片以及标准 `.mermaid` 容器�
 
 `KBPage` 是通过 `KBrowser.newPage()` 创建的桌面 JVM 自动化入口。移动端使用 [KBWebView](#2-kbwebview--ui-组件层) 显示和承载网页。
 
-使用带 JCEF 的 JBR 运行 `./gradlew :desktopApp:verifyDesktopSdk :desktopApp:verifyDesktopSdkWindowed` 可分别验收 OSR 和非 OSR。非 OSR 测试需要可用的桌面并会打开一个测试窗口。JVM 上的只读属性 `JvmWebView.isOSR` 返回浏览器实际是否离屏，包含启动时回退后的结果。远程 JCEF 是进程模式开关，当前仅在 OSR 配置中可启用。Demo 的 MCP server 仅用于 AI 测试 Demo。
+使用带 JCEF 的 JBR 运行 `./gradlew :desktopApp:verifyDesktopSdk :desktopApp:verifyDesktopSdkWindowed` 可分别验收 OSR 和非 OSR。非 OSR 测试需要可用的桌面并会打开一个测试窗口。JVM 上的只读属性 `page.isOSR` (KBrowser 0.2.3+) 返回浏览器实际是否离屏，包含启动时回退后的结果。远程 JCEF 是进程模式开关，当前仅在 OSR 配置中可启用。Demo 的 MCP server 仅用于 AI 测试 Demo。
 
 ### 属性
 

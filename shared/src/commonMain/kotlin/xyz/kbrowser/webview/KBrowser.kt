@@ -58,6 +58,9 @@ object KBrowser {
 
 internal expect fun performGlobalShutdown()
 
+/** JVM: the browser's actual OSR state (post-fallback). Other platforms: false. */
+internal expect fun isOSRNative(webView: KBWebView): Boolean
+
 internal expect suspend fun fetchAxTreeNative(webView: KBWebView): AxTreeData?
 
 internal expect suspend fun findElementsNative(

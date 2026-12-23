@@ -76,7 +76,7 @@ private object OsrMode {
     }
 }
 
-class JvmWebView internal constructor(
+internal class JvmWebView(
     initialUrl: String?,
     profile: KBProfile? = null,
     private val viewportWidth: Int? = null,
@@ -2193,6 +2193,9 @@ internal actual fun performGlobalShutdown() {
         }
     }
 }
+
+internal actual fun isOSRNative(webView: KBWebView): Boolean =
+    (webView as? JvmWebView)?.isOSR == true
 
 internal actual suspend fun fetchAxTreeNative(webView: KBWebView): AxTreeData? {
     if (webView !is JvmWebView) return null

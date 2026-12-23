@@ -19,7 +19,7 @@ object JcefChecker {
     }
 }
 
-class FallbackWebView(initialUrl: String) : KBWebView {
+internal class FallbackWebView(initialUrl: String) : KBWebView {
     override val currentUrl = MutableStateFlow<String?>(initialUrl)
     override val currentTitle = MutableStateFlow<String?>(null)
     override val loadingState = MutableStateFlow<LoadingState>(LoadingState.Finished)

@@ -14,7 +14,6 @@ import androidx.compose.ui.awt.ComposePanel
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import xyz.kbrowser.webview.KBWebView
-import xyz.kbrowser.webview.JvmWebView
 import xyz.kbrowser.webview.KBPage
 import xyz.kbrowser.webview.KBrowser
 import xyz.kbrowser.webview.OperationResult
@@ -56,7 +55,6 @@ private suspend fun runSdkSmoke(useOsr: Boolean, mount: Boolean) {
         withTimeout(60_000) {
             val page = if (useOsr) KBrowser.newPage(viewportWidth = 1280, viewportHeight = 720)
                 else KBrowser.newPage()
-            val view = page.webView as JvmWebView
             if (mount) {
                 withContext(Dispatchers.Main) {
                     window = JFrame("KBrowser desktop SDK test").apply {
@@ -71,7 +69,7 @@ private suspend fun runSdkSmoke(useOsr: Boolean, mount: Boolean) {
             page.setInteractionLocked(true)
             check(page.isAutomationActive)
             page.loadUrl(fixture.toUri().toString())
-            check(view.isOSR == useOsr) { "Expected isOSR=$useOsr, actual=${view.isOSR}" }
+            check(page.isOSR == useOsr) { "Expected isOSR=$useOsr, actual=${page.isOSR}" }
             page.waitFor(selector = "[data-startup-alert-returned]")
             if (CefApp.isRemoteEnabled()) {
                 check(page.evaluateJavascript("String(window.alert).includes('[native code]')") == "false")
@@ -80,7 +78,7 @@ private suspend fun runSdkSmoke(useOsr: Boolean, mount: Boolean) {
             page.setInteractionLocked(false)
             check(!page.isAutomationActive)
             verify(page)
-            println("Verified actual JCEF mode: isOSR=${view.isOSR}")
+            println("Verified actual JCEF mode: isOSR=${page.isOSR}")
         }
     } finally {
         withContext(Dispatchers.Main) {

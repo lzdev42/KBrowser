@@ -20,6 +20,9 @@ class KBPage(val webView: KBWebView) {
     val uuid: String = Random.nextLong().toString()
     val debug: KBDebug get() = webView.debug
 
+    /** Actual render mode (JVM only; false on other platforms and fallback views). */
+    val isOSR: Boolean get() = isOSRNative(webView)
+
     /**
      * Page background color. Defaults to black.
      *

@@ -19,7 +19,7 @@ import org.w3c.dom.HTMLIFrameElement
 import xyz.kbrowser.webview.debug.KBDebug
 import xyz.kbrowser.webview.debug.KBDebugNoop
 
-class WasmKBWebView(
+internal class WasmKBWebView(
     initialUrl: String? = null,
     val profile: KBProfile? = null
 ) : KBWebView {
@@ -362,6 +362,8 @@ internal actual fun setInteractionLockedNative(webView: KBWebView, locked: Boole
 internal actual fun updateMouseTrailNative(webView: KBWebView, viewportX: Int, viewportY: Int) {}
 
 internal actual fun performGlobalShutdown() {}
+
+internal actual fun isOSRNative(webView: KBWebView): Boolean = false
 
 internal actual suspend fun fetchAxTreeNative(webView: KBWebView): AxTreeData? = null
 

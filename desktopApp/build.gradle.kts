@@ -99,3 +99,4 @@ tasks.register<JavaExec>("verifyDesktopSdkWindowed") {
     args("--windowed")
     mustRunAfter("verifyDesktopSdk")
 }
+
