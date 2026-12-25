@@ -106,6 +106,28 @@ internal open class KBCefOsrHandler(
         return scaleFactor * pixelDensity
     }
 
+    /**
+     * Requests one extra frame after a mouse release.
+     *
+     * When the press and release fall inside the same CEF frame window (a fast click),
+     * CEF delivers only the pressed-state frame and never delivers the released one —
+     * the view stays on the pressed appearance until some other event, e.g. a mouse
+     * move, happens to trigger a new frame. Scheduling invalidate() shortly after the
+     * release forces CEF to produce the missing frame. If the release frame already
+     * arrived, the forced frame is identical and costs only one extra repaint.
+     * Only runs while the component is showing (background pages are not painted).
+     */
+    fun scheduleReleaseFrame(browser: CefBrowser) {
+        Timer(RELEASE_FRAME_DELAY_MS) {
+            val uiComp = browser.uiComponent ?: return@Timer
+            if (!uiComp.isShowing) return@Timer
+            browser.invalidate()
+        }.also {
+            it.isRepeats = false
+            it.start()
+        }
+    }
+
     override fun onPopupShow(browser: CefBrowser, show: Boolean) {
         synchronized(myPopupMutex) {
             myPopupShown = show
@@ -338,6 +360,9 @@ internal open class KBCefOsrHandler(
     }
 
     companion object {
+        /** Delays the forced frame past CEF's normal paint delay (~30fps) so a normal click does not double-paint. */
+        private const val RELEASE_FRAME_DELAY_MS = 80
+
         private fun drawByteBuffer(dst: BufferedImage, src: ByteBuffer, rectangles: Array<Rectangle>) {
             val dstData = (dst.raster.dataBuffer as DataBufferInt).data
             val srcData = src.order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()

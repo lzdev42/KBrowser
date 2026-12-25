@@ -225,6 +225,10 @@ internal class KBCefOsrComponent : JPanel() {
             requestFocusInWindow()
             ensureCefFocus()
         }
+        if (e.id == MouseEvent.MOUSE_RELEASED) {
+            // Fast clicks can lose the released-state frame, see KBCefOsrHandler.scheduleReleaseFrame
+            myBrowser?.let { myRenderHandler?.scheduleReleaseFrame(it) }
+        }
     }
 
     override fun processMouseWheelEvent(e: MouseWheelEvent) {
